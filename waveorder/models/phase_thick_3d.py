@@ -133,6 +133,7 @@ def calculate_transfer_function(
     tilt_angle_zenith: Union[float, Tensor] = 0.0,
     tilt_angle_azimuth: Union[float, Tensor] = 0.0,
     pupil_steepness: float = 1e4,
+    zernike_coefficients: list | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Compute the 3D phase transfer function.
 
@@ -207,6 +208,7 @@ def calculate_transfer_function(
         na_det[0],
         invert_phase_contrast,
         pupil_steepness,
+        zernike_coefficients=zernike_coefficients,
     )
 
     device = zen.device
@@ -245,6 +247,7 @@ def _compute_shared_optics(
     numerical_aperture_detection,
     invert_phase_contrast=False,
     pupil_steepness=1e4,
+    zernike_coefficients=None,
 ):
     """Compute optical components independent of illumination tilt."""
     fyy, fxx = util.generate_frequencies(zyx_shape[1:], yx_pixel_size)
@@ -257,18 +260,32 @@ def _compute_shared_optics(
     det_pupil = optics.generate_pupil(
         radial_frequencies, numerical_aperture_detection, wavelength_illumination, steepness=pupil_steepness
     )
+
+    # Apply Zernike aberrations as a complex phase on the detection pupil
+    if zernike_coefficients is not None:
+        zernike_phase = optics.compute_zernike_phase(
+            fxx,
+            fyy,
+            numerical_aperture_detection,
+            wavelength_illumination,
+            zernike_coefficients,
+        )
+        det_pupil_aberrated = det_pupil * torch.exp(1j * zernike_phase)
+    else:
+        det_pupil_aberrated = det_pupil
+
     propagation_kernel = optics.generate_propagation_kernel(
         radial_frequencies, det_pupil, wavelength_illumination / index_of_refraction_media, z_position_list
     )
     greens_function_z = optics.generate_greens_function_z(
         radial_frequencies,
-        det_pupil,
+        det_pupil,  # real-valued support for Green's function
         wavelength_illumination / index_of_refraction_media,
         z_position_list,
         axially_even=False,
     )
 
-    return fyy, fxx, det_pupil, propagation_kernel, greens_function_z
+    return fyy, fxx, det_pupil_aberrated, propagation_kernel, greens_function_z
 
 
 def _calculate_wrap_unsafe_transfer_function(
@@ -284,6 +301,7 @@ def _calculate_wrap_unsafe_transfer_function(
     tilt_angle_zenith=0.0,
     tilt_angle_azimuth=0.0,
     pupil_steepness=1e4,
+    zernike_coefficients=None,
 ):
     fyy, fxx, det_pupil, propagation_kernel, greens_function_z = _compute_shared_optics(
         zyx_shape,
@@ -295,6 +313,7 @@ def _calculate_wrap_unsafe_transfer_function(
         numerical_aperture_detection,
         invert_phase_contrast,
         pupil_steepness,
+        zernike_coefficients=zernike_coefficients,
     )
 
     ill_pupil = optics.generate_tilted_pupil(
@@ -479,6 +498,7 @@ def reconstruct(
     tilt_angle_azimuth: Union[float, Tensor] = 0.0,
     pupil_steepness: float = 1e4,
     apodization_rolloff: float = 0.0,
+    zernike_coefficients: list | None = None,
 ) -> Tensor:
     """Reconstruct 3D phase from a brightfield defocus stack.
 
@@ -546,6 +566,7 @@ def reconstruct(
         tilt_angle_zenith=tilt_angle_zenith,
         tilt_angle_azimuth=tilt_angle_azimuth,
         pupil_steepness=pupil_steepness,
+        zernike_coefficients=zernike_coefficients,
     )
     return apply_inverse_transfer_function(
         zyx_data,

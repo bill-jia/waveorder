@@ -139,6 +139,7 @@ def simulate(
             numerical_aperture_detection=s.numerical_aperture_detection,
             tilt_angle_zenith=s.tilt_angle_zenith,
             tilt_angle_azimuth=s.tilt_angle_azimuth,
+            zernike_coefficients=s.fixed_zernike_coefficients(),
         )
         zyx_data = phase_thick_3d.apply_transfer_function(zyx_phase, real_tf, z_padding=0, brightness=1e3)
         phantom_zyx = zyx_phase.numpy()
@@ -169,6 +170,7 @@ def simulate(
             invert_phase_contrast=s.invert_phase_contrast,
             tilt_angle_zenith=s.tilt_angle_zenith,
             tilt_angle_azimuth=s.tilt_angle_azimuth,
+            zernike_coefficients=s.fixed_zernike_coefficients(),
         )
         # Zero absorption, phase-only object
         yx_absorption = torch.zeros_like(yx_phase)
@@ -245,6 +247,7 @@ def compute_transfer_function(
             invert_phase_contrast=s.invert_phase_contrast,
             tilt_angle_zenith=s.tilt_angle_zenith,
             tilt_angle_azimuth=s.tilt_angle_azimuth,
+            zernike_coefficients=s.fixed_zernike_coefficients(),
         )
         U, S, Vh = isotropic_thin_3d.calculate_singular_system(absorption_tf, phase_tf)
 
@@ -269,6 +272,7 @@ def compute_transfer_function(
             invert_phase_contrast=s.invert_phase_contrast,
             tilt_angle_zenith=s.tilt_angle_zenith,
             tilt_angle_azimuth=s.tilt_angle_azimuth,
+            zernike_coefficients=s.fixed_zernike_coefficients(),
         )
 
         return xr.Dataset(
@@ -466,12 +470,24 @@ def optimize(
     # Pre-allocate z index tensor on device (avoids GPU sync per iteration)
     z_indices = -torch.arange(Z, device=device) + (Z // 2)
 
+    # Zernike field names for resolving tensor params
+    zernike_field_names = s.zernike_field_names
+    zernike_defaults = s.get_zernike_coefficients()
+
     def reconstruct_fn(data, **tensor_params):
         na_ill = tensor_params.get("numerical_aperture_illumination", s.numerical_aperture_illumination)
         na_det = tensor_params.get("numerical_aperture_detection", s.numerical_aperture_detection)
         z_offset = tensor_params.get("z_focus_offset", s.z_focus_offset)
         tilt_zenith = tensor_params.get("tilt_angle_zenith", s.tilt_angle_zenith)
         tilt_azimuth = tensor_params.get("tilt_angle_azimuth", s.tilt_angle_azimuth)
+
+        # Collect Zernike coefficients from tensor_params or defaults
+        zernike_coeffs = [
+            tensor_params.get(name, default) for name, default in zip(zernike_field_names, zernike_defaults)
+        ]
+        # Only pass zernike if any are non-zero or optimizable
+        has_zernike = any(not (isinstance(c, (int, float)) and c == 0) for c in zernike_coeffs)
+        zernike_arg = zernike_coeffs if has_zernike else None
 
         if recon_dim == 2:
             z_positions = (z_indices + z_offset) * s.z_pixel_size
@@ -488,6 +504,7 @@ def optimize(
                 tilt_angle_zenith=tilt_zenith,
                 tilt_angle_azimuth=tilt_azimuth,
                 pupil_steepness=optim_steepness,
+                zernike_coefficients=zernike_arg,
             )[1]  # [1] = phase
         else:
             return phase_thick_3d.reconstruct(
@@ -504,6 +521,7 @@ def optimize(
                 tilt_angle_zenith=tilt_zenith,
                 tilt_angle_azimuth=tilt_azimuth,
                 pupil_steepness=optim_steepness,
+                zernike_coefficients=zernike_arg,
             )
 
     if loss_settings is None:
