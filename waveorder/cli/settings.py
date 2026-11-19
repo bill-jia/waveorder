@@ -20,6 +20,7 @@ from waveorder.optim.autoreg import AutoRegularizationIgnoredWarning
 from waveorder.optim.losses import MidbandPowerLossSettings, _LossBaseModel
 
 _LOSS_TYPE_MAP = {
+    "alternating_slice_correlation": "AlternatingSliceCorrelationLossSettings",
     "midband_power": "MidbandPowerLossSettings",
     "total_variation": "TotalVariationLossSettings",
     "laplacian_variance": "LaplacianVarianceLossSettings",

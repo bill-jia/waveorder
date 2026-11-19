@@ -167,3 +167,48 @@ def test_phase_2d_no_optimizable_params_runs_standard():
 
     assert returned_settings.transfer_function.z_focus_offset == 0
     assert recon is not None
+
+
+def test_phase_alternating_keeps_absolute_positions_and_returns_all_planes(monkeypatch):
+    import torch
+    import xarray as xr
+
+    from waveorder.api import phase
+    from waveorder.optim.losses import AlternatingSliceCorrelationLossSettings
+
+    raw = torch.rand(1, 6, 16, 18).numpy() + 1
+    data = xr.DataArray(raw, dims=("c", "z", "y", "x"))
+    s = phase.Settings(
+        transfer_function=phase.TransferFunctionSettings(
+            z_focus_offset={"init": 0.25, "lr": 0.01},
+            z_pixel_size=0.8,
+            yx_pixel_size=0.2,
+            numerical_aperture_illumination=0.6,
+            numerical_aperture_detection=0.75,
+        )
+    )
+    real = phase.isotropic_thin_3d.reconstruct
+    calls = []
+
+    def record(data, **kwargs):
+        calls.append((data.detach().clone(), kwargs["z_position_list"].detach().clone()))
+        return real(data, **kwargs)
+
+    monkeypatch.setattr(phase.isotropic_thin_3d, "reconstruct", record)
+    fitted, images = phase.optimize(
+        [data, data],
+        settings=s,
+        max_iterations=1,
+        loss_settings=AlternatingSliceCorrelationLossSettings(),
+        log_regularization_lr=0.01,
+    )
+    for parity, (volume, positions) in enumerate(calls):
+        torch.testing.assert_close(volume[0], torch.from_numpy(raw[0, parity::2]))
+        torch.testing.assert_close(positions, ((3.25 - torch.arange(6)) * 0.8)[parity::2])
+    assert len(calls) == 2
+    assert fitted.transfer_function.numerical_aperture_detection == 0.75
+    assert fitted.apply_inverse.regularization_strength != s.apply_inverse.regularization_strength
+    for image in images:
+        torch.testing.assert_close(
+            torch.from_numpy(image.values), torch.from_numpy(phase.reconstruct(data, 2, fitted).values)
+        )

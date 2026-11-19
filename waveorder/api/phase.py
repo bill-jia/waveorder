@@ -36,7 +36,7 @@ from waveorder.optim import (
     optimize_reconstruction,
 )
 from waveorder.optim._types import OptimizableFloat
-from waveorder.optim.losses import MidbandPowerLossSettings, build_loss_fn
+from waveorder.optim.losses import AlternatingSliceCorrelationLossSettings, MidbandPowerLossSettings, build_loss_fn
 
 # --- Settings ---
 
@@ -396,7 +396,7 @@ def reconstruct(
 
 
 def optimize(
-    czyx_data: xr.DataArray,
+    czyx_data: xr.DataArray | list[xr.DataArray],
     recon_dim: Literal[2, 3] = 2,
     settings: Settings = None,
     max_iterations: int = 10,
@@ -409,13 +409,24 @@ def optimize(
     log_dir: str | None = None,
     log_images: bool = False,
     device: str | torch.device | None = None,
-) -> tuple[Settings, xr.DataArray]:
+    *,
+    loss_mask=None,
+    parameter_bounds: dict[str, tuple[float, float]] | None = None,
+    log_regularization_lr: float = 0.0,
+) -> tuple[Settings, xr.DataArray | list[xr.DataArray]]:
     """Optimize reconstruction parameters.
 
     Parameters
     ----------
     czyx_data : xr.DataArray
-        CZYX brightfield data (single channel).
+        CZYX brightfield data, or equal-sized CZYX fields sharing one pupil.
+    loss_mask : array-like, optional
+        Boolean YX or per-field BYX mask for alternating-slice correlation.
+    parameter_bounds : dict, optional
+        Projected Adam bounds by parameter name. Bounds on log_regularization
+        use natural log units.
+    log_regularization_lr : float
+        Positive to learn log regularization alongside the optical parameters.
     recon_dim : {2, 3}
         Reconstruction dimensionality.
     settings : Settings
@@ -452,16 +463,37 @@ def optimize(
 
     opt_params, _ = extract_optimizable_params(settings.transfer_function)
 
+    if not np.isfinite(log_regularization_lr) or log_regularization_lr < 0:
+        raise ValueError("log_regularization_lr must be nonnegative")
+    if log_regularization_lr:
+        eta = settings.apply_inverse.regularization_strength
+        if eta <= 0:
+            raise ValueError("Learning log regularization requires a positive initial value")
+        opt_params["log_regularization"] = (float(np.log(eta)), log_regularization_lr)
+
+    multiple = isinstance(czyx_data, list)
+    fields = czyx_data if multiple else [czyx_data]
+    if not fields or any(
+        f.dims != ("c", "z", "y", "x") or f.shape[0] != 1 or f.shape != fields[0].shape for f in fields
+    ):
+        raise ValueError("Expected equal-sized single-channel CZYX fields")
+    alternating = isinstance(loss_settings, AlternatingSliceCorrelationLossSettings)
+    if alternating and (recon_dim != 2 or fields[0].shape[1] < 3):
+        raise ValueError("Alternating-slice correlation requires 2D phase and at least three z planes")
+
+    def final_reconstruct(config):
+        if not multiple:
+            return reconstruct(fields[0], recon_dim=recon_dim, settings=config, device=device)
+        tf = compute_transfer_function(fields[0], recon_dim, config, device)
+        return apply_inverse_transfer_function(fields, tf, recon_dim, config, device)
+
     if not opt_params:
-        print("No optimizable parameters found. Running standard reconstruction.")
-        return settings, reconstruct(czyx_data, recon_dim=recon_dim, settings=settings, device=device)
-
+        return settings, final_reconstruct(settings)
     logger = TensorBoardLogger(log_dir) if log_dir else NullLogger()
-
     s = settings.transfer_function.resolve_floats()
-    zyx_data = torch.tensor(czyx_data.values[0], dtype=torch.float32, device=device)
-    Z = zyx_data.shape[0]
-    yx_shape = (zyx_data.shape[1], zyx_data.shape[2])
+    volumes = [torch.as_tensor(f.values[0], dtype=torch.float32, device=device) for f in fields]
+    zyx_data = torch.stack(volumes) if multiple else volumes[0]
+    Z, *yx_shape = zyx_data.shape[-3:]
 
     # Soft pupil cutoff for smooth gradients during optimization.
     # The final reconstruction (after optimize returns) uses the default 1e4.
@@ -489,23 +521,34 @@ def optimize(
         has_zernike = any(not (isinstance(c, (int, float)) and c == 0) for c in zernike_coeffs)
         zernike_arg = zernike_coeffs if has_zernike else None
 
+        log_eta = tensor_params.get("log_regularization")
+        eta = settings.apply_inverse.regularization_strength if log_eta is None else torch.exp(log_eta)
         if recon_dim == 2:
             z_positions = (z_indices + z_offset) * s.z_pixel_size
-            return isotropic_thin_3d.reconstruct(
-                data,
+            model_kwargs = dict(
                 yx_pixel_size=s.yx_pixel_size,
-                z_position_list=z_positions,
                 wavelength_illumination=s.wavelength_illumination,
                 index_of_refraction_media=s.index_of_refraction_media,
                 numerical_aperture_illumination=na_ill,
                 numerical_aperture_detection=na_det,
                 invert_phase_contrast=s.invert_phase_contrast,
-                regularization_strength=settings.apply_inverse.regularization_strength,
+                regularization_strength=eta,
                 tilt_angle_zenith=tilt_zenith,
                 tilt_angle_azimuth=tilt_azimuth,
                 pupil_steepness=optim_steepness,
                 zernike_coefficients=zernike_arg,
-            )[1]  # [1] = phase
+            )
+            if alternating:
+                # Index the physical positions before splitting; re-centering
+                # the two stacks separately changes the defocus of one half.
+                halves = [
+                    isotropic_thin_3d.reconstruct(
+                        data[..., parity::2, :, :], z_position_list=z_positions[parity::2], **model_kwargs
+                    )[1]
+                    for parity in (0, 1)
+                ]
+                return torch.stack(halves, dim=-3)
+            return isotropic_thin_3d.reconstruct(data, z_position_list=z_positions, **model_kwargs)[1]
         else:
             return phase_thick_3d.reconstruct(
                 data,
@@ -517,7 +560,7 @@ def optimize(
                 numerical_aperture_illumination=na_ill,
                 numerical_aperture_detection=na_det,
                 invert_phase_contrast=s.invert_phase_contrast,
-                regularization_strength=settings.apply_inverse.regularization_strength,
+                regularization_strength=eta,
                 tilt_angle_zenith=tilt_zenith,
                 tilt_angle_azimuth=tilt_azimuth,
                 pupil_steepness=optim_steepness,
@@ -532,7 +575,14 @@ def optimize(
         NA_det=s.numerical_aperture_detection,
         wavelength=s.wavelength_illumination,
         pixel_size=s.yx_pixel_size,
+        mask=loss_mask,
     )
+
+    if multiple and not alternating:
+        image_loss = loss_fn
+
+        def loss_fn(recon):
+            return torch.stack([image_loss(image) for image in recon]).mean()
 
     def log_extras(step, lgr, param_tensors):
         if not log_images:
@@ -571,19 +621,31 @@ def optimize(
         loss_fn=loss_fn,
         optimizable_params=opt_params,
         logger=logger,
+        shared_parameters=multiple,
+        parameter_bounds=parameter_bounds,
         **optim_kwargs,
     )
+
+    if alternating and not result.loss_history:
+        raise RuntimeError("No alternating-slice objective evaluation succeeded")
 
     # Build updated settings
     new_tf_dict = settings.transfer_function.model_dump()
     for dotted_name, value in result.optimized_values.items():
+        if dotted_name == "log_regularization":
+            continue
         field_name = dotted_name.split(".")[-1]
         new_tf_dict[field_name] = value
 
+    inverse = settings.apply_inverse
+    if log_regularization_lr:
+        inverse = inverse.model_copy(
+            update={"regularization_strength": float(np.exp(result.optimized_values["log_regularization"]))}
+        )
     new_settings = Settings(
         transfer_function=TransferFunctionSettings(**new_tf_dict),
-        apply_inverse=settings.apply_inverse,
+        apply_inverse=inverse,
     )
 
-    final_recon = reconstruct(czyx_data, recon_dim=recon_dim, settings=new_settings, device=device)
+    final_recon = final_reconstruct(new_settings)
     return new_settings, final_recon

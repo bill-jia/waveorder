@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Literal, Union
 
 import torch
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from torch import Tensor
 
 
@@ -40,6 +40,25 @@ class MidbandPowerLossSettings(_LossBaseModel):
         default=[0.125, 0.25],
         description="inner/outer fractions of cutoff frequency",
     )
+
+
+class AlternatingSliceCorrelationLossSettings(_LossBaseModel):
+    """Maximize Pearson r between phase maps from even and odd acquisition planes.
+
+    An optional annulus in cycles per micrometer is applied before the
+    spatial mask. With multiple fields, each field contributes one r.
+    """
+
+    type: Literal["alternating_slice_correlation"] = "alternating_slice_correlation"
+    band_cycles_per_um: tuple[float, float] | None = None
+
+    @model_validator(mode="after")
+    def validate_band(self):
+        if self.band_cycles_per_um is not None:
+            low, high = self.band_cycles_per_um
+            if not 0 <= low < high < float("inf"):
+                raise ValueError("band_cycles_per_um requires 0 <= low < high < infinity")
+        return self
 
 
 class TotalVariationLossSettings(_LossBaseModel):
@@ -95,6 +114,7 @@ class SpectralFlatnessLossSettings(_LossBaseModel):
 
 
 LossSettings = Union[
+    AlternatingSliceCorrelationLossSettings,
     MidbandPowerLossSettings,
     TotalVariationLossSettings,
     LaplacianVarianceLossSettings,
@@ -108,6 +128,8 @@ def build_loss_fn(
     NA_det: float,
     wavelength: float,
     pixel_size: float,
+    *,
+    mask: Tensor | None = None,
 ):
     """Create a loss function from settings and optical parameters.
 
@@ -128,6 +150,10 @@ def build_loss_fn(
         Function that takes a 2D ``(Y, X)`` or 3D ``(Z, Y, X)``
         reconstruction tensor and returns a scalar loss to minimize.
     """
+    if isinstance(loss_settings, AlternatingSliceCorrelationLossSettings):
+        return _make_alternating_loss(pixel_size, loss_settings.band_cycles_per_um, mask)
+    if mask is not None:
+        raise ValueError("A spatial mask is supported for alternating_slice_correlation only")
     if loss_settings.type == "midband_power":
         return _make_midband_power_loss(
             NA_det,
@@ -150,6 +176,45 @@ def build_loss_fn(
         )
     else:
         raise ValueError(f"Unknown loss type: {loss_settings.type}")
+
+
+def _make_alternating_loss(pixel_size, band, mask):
+    from waveorder._pixel_size import YXPixelSize
+
+    spacing = YXPixelSize.from_value(pixel_size)
+
+    def loss_fn(maps: Tensor) -> Tensor:
+        if maps.ndim not in (3, 4) or maps.shape[-3] != 2:
+            raise ValueError("Expected two alternating phase maps per field, (..., 2, Y, X)")
+        if maps.ndim == 3:
+            maps = maps.unsqueeze(0)
+        if band is not None:
+            ny, nx = maps.shape[-2:]
+            fy = torch.fft.fftfreq(ny, spacing.y, device=maps.device)
+            fx = torch.fft.rfftfreq(nx, spacing.x, device=maps.device)
+            radius = torch.hypot(fy[:, None], fx)
+            keep = (radius >= band[0]) & (radius < band[1])
+            if not keep.any():
+                raise ValueError("The requested band contains no Fourier bins")
+            maps = torch.fft.irfft2(torch.fft.rfft2(maps) * keep, s=(ny, nx))
+        if mask is None:
+            centered = maps - maps.mean(dim=(-2, -1), keepdim=True)
+        else:
+            roi = torch.as_tensor(mask, device=maps.device)
+            if roi.dtype != torch.bool or roi.shape not in (maps.shape[-2:], maps[:, 0].shape):
+                raise ValueError("mask must be boolean YX or BYX matching the input fields")
+            count = roi.sum(dim=(-2, -1), keepdim=True)
+            if (count < 2).any():
+                raise ValueError("At least two masked pixels are needed per field")
+            roi = roi.unsqueeze(-3)
+            mean = (maps * roi).sum(dim=(-2, -1), keepdim=True) / count.unsqueeze(-3)
+            centered = (maps - mean) * roi
+        vectors = centered.flatten(-2)
+        norms = torch.linalg.vector_norm(vectors, dim=-1)
+        r = (vectors[:, 0] * vectors[:, 1]).sum(-1) / norms.prod(-1).clamp_min(1e-18)
+        return 1 - r.mean()
+
+    return loss_fn
 
 
 def _make_midband_power_loss(NA_det, wavelength, pixel_size, midband_fractions):

@@ -49,6 +49,15 @@ opt_settings = phase.Settings(
     )
 )
 
+# For a through-focus reproducibility fit, substitute this loss in the
+# phase.optimize call below (band limits are in cycles per micrometer):
+# from waveorder.optim.losses import AlternatingSliceCorrelationLossSettings
+# loss = AlternatingSliceCorrelationLossSettings(band_cycles_per_um=(0.30, 0.60))
+# settings, phase_image = phase.optimize(data, settings=opt_settings, loss_settings=loss)
+# Pass loss_mask=cell_mask to score cell interiors after bandpass filtering.
+# A list of equal-sized CZYX fields fits a shared pupil with equal field weights.
+# Each half keeps its physical z coordinates; the returned phase uses all planes.
+
 log_dir = f"./runs/{datetime.datetime.now():%Y%m%d_%H%M%S}"
 
 optimized_settings, recon = phase.optimize(

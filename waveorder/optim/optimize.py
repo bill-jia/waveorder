@@ -61,6 +61,8 @@ def optimize_reconstruction(
     logger: OptimLogger | None = None,
     log_images: bool = False,
     log_extras_fn: Callable | None = None,
+    shared_parameters: bool = False,
+    parameter_bounds: dict[str, tuple[float, float]] | None = None,
 ) -> OptimizationResult:
     """Run optimization loop over reconstruction parameters.
 
@@ -71,6 +73,10 @@ def optimize_reconstruction(
     reconstruct_fn : callable
         Function that takes ``(data, **params)`` and returns a
         reconstruction.
+    shared_parameters : bool
+        Fit one set of scalar parameters to a batch using a batch-aware loss.
+    parameter_bounds : dict, optional
+        Inclusive per-parameter limits applied after Adam or NAdam updates.
     loss_fn : callable
         Function that takes a reconstruction and returns a scalar loss.
     optimizable_params : dict[str, tuple[float, float]]
@@ -127,6 +133,13 @@ def optimize_reconstruction(
     if method not in valid_methods:
         raise ValueError(f"Unknown method {method!r}. Must be one of {valid_methods}.")
 
+    if parameter_bounds:
+        if method not in ("adam", "nadam"):
+            raise ValueError("Projected parameter bounds require Adam or NAdam")
+        for name, (low, high) in parameter_bounds.items():
+            if name not in optimizable_params or not low <= optimizable_params[name][0] <= high:
+                raise ValueError(f"Invalid bounds or initial value for {name}")
+
     if use_gradients is None:
         use_gradients = method in ("adam", "nadam", "lbfgs")
 
@@ -163,6 +176,8 @@ def optimize_reconstruction(
         loss_fn,
         optimizable_params,
         fixed_params=fixed_params,
+        shared_parameters=shared_parameters,
+        parameter_bounds=parameter_bounds,
         method=method,
         max_iterations=max_iterations,
         convergence_tol=convergence_tol,
@@ -188,6 +203,8 @@ def _optimize_gradient(
     logger=None,
     log_images=False,
     log_extras_fn=None,
+    shared_parameters=False,
+    parameter_bounds=None,
 ) -> OptimizationResult:
     """Gradient-based optimization (Adam, L-BFGS).
 
@@ -201,7 +218,7 @@ def _optimize_gradient(
     if fixed_params is None:
         fixed_params = {}
 
-    batched = data.ndim == 4
+    batched = data.ndim == 4 and not shared_parameters
     B = data.shape[0] if batched else 1
 
     param_tensors: dict[str, Tensor] = {}
@@ -290,8 +307,13 @@ def _optimize_gradient(
                 if use_gradients:
                     loss.backward()
                     optimizer.step()
+                    with torch.no_grad():
+                        for name, limits in (parameter_bounds or {}).items():
+                            param_tensors[name].clamp_(*limits)
 
         except (RuntimeError, ValueError):
+            if shared_parameters and not loss_history:
+                raise
             # SVD convergence failure or NaN — revert to last good params
             with torch.no_grad():
                 for name, t in param_tensors.items():

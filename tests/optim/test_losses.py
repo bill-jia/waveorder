@@ -140,3 +140,20 @@ def test_losses_are_tile_size_invariant():
         assert 0.5 < ratio < 2.0, (
             f"{settings.type}: loss ratio {ratio:.2f} (small={loss_small:.4f}, large={loss_large:.4f})"
         )
+
+
+def test_alternating_masked_band_and_gradient():
+    from waveorder.optim.losses import AlternatingSliceCorrelationLossSettings
+
+    torch.manual_seed(2)
+    maps = torch.randn(3, 2, 17, 22, requires_grad=True)
+    mask = torch.rand(3, 17, 22) > 0.2
+    settings = AlternatingSliceCorrelationLossSettings(band_cycles_per_um=(0.1, 0.4))
+    loss = build_loss_fn(settings, 0.75, 0.625, 1.0, mask=mask)(maps)
+    radius = torch.hypot(torch.fft.fftfreq(17)[:, None], torch.fft.fftfreq(22))
+    band = (radius >= 0.1) & (radius < 0.4)
+    images = torch.fft.ifft2(torch.fft.fft2(maps) * band).real
+    expected = 1 - torch.stack([torch.corrcoef(pair[:, roi])[0, 1] for pair, roi in zip(images, mask)]).mean()
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    assert torch.isfinite(maps.grad).all() and maps.grad.norm() > 0

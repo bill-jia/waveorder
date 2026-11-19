@@ -556,6 +556,8 @@ def optimize(
                 regularization_strength=settings.apply_inverse.regularization_strength,
             )
 
+    if getattr(loss_settings, "type", None) == "alternating_slice_correlation":
+        raise ValueError("Alternating-slice correlation requires 2D phase reconstruction")
     if loss_settings is None:
         loss_settings = MidbandPowerLossSettings()
 
