@@ -8,6 +8,8 @@ We have organized our documentation by user type and intended task.
 
 **Reconstruct with a GUI:** start with the [plugin's reconstruction guide](guide/napari-plugin-guide.md#acquisition--reconstruction-tab).
 
+**Estimate unknown optical parameters from my data:** start with the [auto-tuning guide](guide/optimization-guide.md).
+
 
 **Integrate `waveorder` into my software:** start with [`examples/`](examples/)
 

@@ -6,6 +6,7 @@ Most examples require `pip install waveorder[all]` for `napari` and `jupyter`. V
 |------------------|----------------------------|-------------------------------------------------------------------------------------------------------|
 | `configs/`       | `pip install waveorder[all]`           | Demonstrates `waveorder`'s config-file-based command-line interface. |
 | `models/`        | `pip install waveorder[all]`      | Demonstrates the latest functionality of `waveorder` through simulations and reconstructions using various models. |
+| `optimization/`  | `pip install waveorder[all]`      | Demonstrates auto-tuning of reconstruction parameters; see the [auto-tuning guide](../guide/optimization-guide.md). |
 | `maintenance/`   | `pip install waveorder`                | Examples of computational imaging methods enabled by functionality of waveorder; scripts are maintained with automated tests.               |
 | `visuals/`       | `pip install waveorder[all]`      | Visualizations of transfer functions and Green's tensors.                                    |
 | `deprecated/` | `pip install waveorder[all]`, complete datasets | Provides examples of real-data reconstructions; serves as documentation and is not actively maintained. |

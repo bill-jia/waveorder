@@ -16,6 +16,7 @@ User Guides
     guide/napari-plugin-guide
     guide/calibration-guide
     guide/reconstruction-guide
+    guide/optimization-guide
     guide/development-guide
 
 Index
