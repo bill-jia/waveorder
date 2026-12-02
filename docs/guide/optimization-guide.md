@@ -138,13 +138,42 @@ All losses measure image quality and are negated internally so the optimizer min
 
 | `type` | Behavior |
 |---|---|
-| `midband_power` | Maximizes power in an annulus of spatial frequencies, given as fractions of the cutoff `2 * NA_det / wavelength`. The default and the best general-purpose starting point. |
+| `midband_power` | Maximizes power in an annulus of spatial frequencies, given as fractions of the cutoff `2 * NA_det / wavelength`. The default and a general-purpose starting point for fixed regularization. |
+| `weighted_midband_power` | Scale- and offset-invariant rational spectral power ratio (`Hann`-windowed) with steep `t^3.8` upper-passband detail weighting, tempered ultra-low drift (`0.018×`) in the denominator, and a `1.80×` WOTF-rim noise penalty. Recommended for 2D phase when jointly tuning `regularization_strength` or paired with `rim_taper`. Set `for_focus: true` for smoother (`0.25 + 0.75 * t^1.5`) defocus sweeps. |
+| `alternating_slice_correlation` | Maximizes Pearson correlation between 2D phase reconstructions from even and odd Z-planes (optionally bandpass-filtered via `band_cycles_per_um` and spatially masked via `loss_mask`). |
 | `laplacian_variance` | Classic autofocus metric. Smooth landscape for defocus parameters. |
 | `total_variation` | Real-space edge sharpness; complements the frequency-domain metrics. |
 | `normalized_variance` | Contrast relative to brightness, `var / mean²`. |
 | `spectral_flatness` | Rewards evenly distributed midband power. |
 
-For `midband_power` and `spectral_flatness`, `midband_fractions: [inner, outer]` selects the frequency band. The default `[0.125, 0.25]` targets cellular feature sizes while avoiding low-frequency background variation and high-frequency noise. Widen the band for finer structures, narrow it if background gradients dominate.
+For `midband_power`, `weighted_midband_power`, and `spectral_flatness`, `midband_fractions: [inner, outer]` selects the frequency band. The default `[0.125, 0.25]` targets cellular feature sizes while avoiding low-frequency background variation and high-frequency noise. Widen the band for finer structures, narrow it if background gradients dominate.
+
+When tuning `regularization_strength` (via `log_regularization_lr > 0` in `phase.optimize`), prefer `weighted_midband_power` over unweighted `midband_power`: because 2D phase WOTF singular values vanish as `f_r² → 0`, unweighted midband ratios can increase monotonically with regularization (crushing cell-body contrast) or decrease monotonically without scale normalization. Pair `weighted_midband_power` with `rim_taper=0.16` on `phase.ApplyInverseSettings` so the optimizer sees the same rim-apodized reconstruction produced at inference time.
+
+## Multi-decade 2D phase regularization sweep
+
+For a fast, initialization-independent regularization pick on 2D phase stacks, use `select_regularization_2d` (in `waveorder.optim`):
+
+```python
+from waveorder.optim import select_regularization_2d
+
+result = select_regularization_2d(
+    zyx_stack,
+    yx_pixel_size=0.2089,
+    z_pixel_size=1.031 * 1.333,
+    wavelength_illumination=0.532,
+    index_of_refraction_media=1.333,
+    numerical_aperture_illumination=0.65,
+    numerical_aperture_detection=0.75,
+    rim_taper=0.16,
+    device="auto",
+)
+print(result.regularization_strength, result.transfer_function_peak_squared)
+```
+
+`select_regularization_2d` selects a high-contrast central crop, builds the WOTF and 2×2 Hermitian Gram matrix once, and evaluates a 15-point log-spaced grid anchored to the analytical peak squared phase singular value `S_phase,max²` (`[2e-4 · S_max², 0.65 · S_max²]`, built by `build_regularization_grid`) using `weighted_midband_power` and `rim_taper` — typically completing in under 100 ms on GPU and converging to the same optimum regardless of starting regularization.
+
+To also track per-FOV focal drift in real time during multi-FOV reconstruction (without running iterative optimization per FOV), use `FastPhase2DReconstructor(..., auto_z_focus_offset=True)` — see the [reconstruction guide](reconstruction-guide.md#persistent-multi-fov-and-per-fov-auto-z-reconstruction).
 
 ## Choosing an optimizer
 
@@ -199,7 +228,9 @@ If a tuned parameter comes back exactly equal to its initial value, this is the 
 
 **Birefringence is not supported.** A configuration combining optimizable parameters with a `birefringence` block raises `NotImplementedError`.
 
-**Phase optimization uses a softened pupil.** During optimization the pupil edge is smoothed (steepness 100 rather than the default 1e4) so gradients flow across the cutoff. The final reconstruction uses the sharp pupil, so it will differ slightly from the last reconstruction seen during optimization.
+**Phase optimization uses a softened pupil and exact coupled Gram gradients.** During optimization the pupil edge is smoothed (steepness 100 rather than the default 1e4) so gradients flow across the cutoff. The final reconstruction uses the sharp pupil, so it will differ slightly from the last reconstruction seen during optimization. For 2D phase, both optimization and final reconstruction use the same closed-form 2×2 Hermitian Gram inverse (`decomposition="gram"`), keeping absorption-phase coupling consistent even under oblique illumination.
+
+**Cartesian tilt parameterization avoids the `(0, 0)` polar singularity.** When both `tilt_angle_zenith` and `tilt_angle_azimuth` are optimizable in `phase.optimize` (without explicit polar bounds), `waveorder` optimizes smoothly in Cartesian `(tilt_x, tilt_y)` with a small off-origin seed nudge when starting near zero, preventing zero azimuth gradients at `zenith = 0`, negative zenith values, and wrap-around seams at `0°/360°`. Near `zenith ≈ 0`, azimuth is geometrically ill-defined (a tiny horizontal or vertical decentering can wrap between `0°`, `180°`, and `360°`); when your illuminator is already verified centered (`≲ 1°`), leaving tilt fixed avoids fitting crop asymmetry and speeds up optimization.
 
 ## Shift-variant aberrations
 
@@ -210,9 +241,12 @@ The workflow above fits one set of parameters to a whole field of view. For fiel
 | Path | Contents |
 |---|---|
 | `waveorder/optim/_types.py` | `OptimizableFloat` and the `init`/`lr` parsing |
-| `waveorder/optim/losses.py` | Loss settings classes and implementations |
+| `waveorder/optim/losses.py` | Loss settings classes (`WeightedMidbandPowerLossSettings`, `MidbandPowerLossSettings`, etc.) |
+| `waveorder/optim/autoreg.py` | `select_regularization`, `select_regularization_2d`, and `build_regularization_grid` |
 | `waveorder/optim/optimize.py` | Optimization loops for each method |
-| `waveorder/api/phase.py` | `phase.optimize` |
+| `waveorder/models/isotropic_thin_3d.py` | `FastPhase2DReconstructor`, `FocusOffsetBank`, `OpticalWorkspace`, and 2×2 Gram inverse |
+| `waveorder/sampling.py` | `rim_taper_weights` and transverse apodization utilities |
+| `waveorder/api/phase.py` | `phase.optimize`, `phase.reconstruct`, and `phase.ApplyInverseSettings` |
 | `waveorder/api/fluorescence.py` | `fluorescence.optimize` |
 | `waveorder/cli/reconstruct.py` | CLI integration and `_optimized.yml` output |
 | `waveorder/cli/settings.py` | `OptimizationSettings` schema |

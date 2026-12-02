@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Literal, Union
 
@@ -10,7 +11,7 @@ import torch
 import xarray as xr
 from pydantic import Field, NonNegativeFloat, model_validator
 
-from waveorder import optics, util
+from waveorder import optics, sampling, util
 from waveorder._pixel_size import YXPixelSize
 from waveorder.api._settings import (
     FourierApplyInverseSettings,
@@ -29,6 +30,12 @@ from waveorder.api._utils import (
 )
 from waveorder.device import resolve_device
 from waveorder.models import isotropic_thin_3d, phase_thick_3d
+from waveorder.models.isotropic_thin_3d import (
+    FastPhase2DReconstructor,
+    FocusOffsetBank,
+    compute_bf_rms_error,
+    select_focus_rois,
+)
 from waveorder.optim import (
     NullLogger,
     TensorBoardLogger,
@@ -36,7 +43,12 @@ from waveorder.optim import (
     optimize_reconstruction,
 )
 from waveorder.optim._types import OptimizableFloat
-from waveorder.optim.losses import AlternatingSliceCorrelationLossSettings, MidbandPowerLossSettings, build_loss_fn
+from waveorder.optim.losses import (
+    AlternatingSliceCorrelationLossSettings,
+    MidbandPowerLossSettings,
+    WeightedMidbandPowerLossSettings,
+    build_loss_fn,
+)
 
 # --- Settings ---
 
@@ -63,7 +75,24 @@ class TransferFunctionSettings(
         return self
 
 
-ApplyInverseSettings = FourierApplyInverseSettings
+class ApplyInverseSettings(FourierApplyInverseSettings):
+    rim_taper: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.45,
+        description=(
+            "isotropic raised-cosine apodization fraction over the outermost rim of "
+            "min(f_WOTF, f_Nyquist) for 2D phase; suppresses WOTF-rim woven and +-45 deg "
+            "diagonal grid artifacts while preserving passband biological detail (0 = off; "
+            "0.16 recommended for high-NA 2D phase)"
+        ),
+    )
+
+    def to_model_kwargs(self) -> dict:
+        kwargs = super().to_model_kwargs()
+        # Resolved into isotropic frequency weights using transfer_function optics.
+        kwargs.pop("rim_taper", None)
+        return kwargs
 
 
 class Settings(MyBaseModel):
@@ -326,6 +355,22 @@ def apply_inverse_transfer_function(
 
     # Normalize input: list -> (B,Z,Y,X), single -> (Z,Y,X)
     is_list = isinstance(czyx_data, list)
+
+    # Fast precomputed half-plane / streaming phase filter path for 2D phase
+    if recon_dim == 2 and isinstance(transfer_function, Mapping) and "f_phase" in transfer_function:
+        f_phase = transfer_function["f_phase"].to(device)
+        half_plane = bool(transfer_function.get("half_plane", transfer_function.get("even_yx", False)))
+        data_list = czyx_data if is_list else [czyx_data]
+        with torch.no_grad():
+            outputs = [
+                isotropic_thin_3d.apply_phase_filter_streaming(d.values[0], f_phase, half_plane)
+                for d in data_list
+            ]
+        ch = _output_channel_names(recon_phase=True, recon_dim=2)
+        if is_list:
+            return [_wrap_output_tensor(out, ch, d, True) for out, d in zip(outputs, data_list)]
+        return _wrap_output_tensor(outputs[0], ch, czyx_data, True)
+
     if is_list:
         data_list = czyx_data
         zyx_tensor = torch.stack(
@@ -338,9 +383,25 @@ def apply_inverse_transfer_function(
     # [phase only, 2]
     if recon_dim == 2:
         U, S, Vh = _to_singular_system(transfer_function)
+        taper_w = None
+        if settings.apply_inverse.rim_taper > 0.0:
+            s_tf = settings.transfer_function.resolve_floats()
+            wotf_cut = (s_tf.numerical_aperture_detection + s_tf.numerical_aperture_illumination) / (
+                s_tf.wavelength_illumination
+            )
+            taper_w = sampling.rim_taper_weights(
+                (int(S.shape[-2]), int(S.shape[-1])),
+                s_tf.yx_pixel_size,
+                wotf_cut,
+                settings.apply_inverse.rim_taper,
+                rfft=False,
+                device=device,
+            )
         _, output = isotropic_thin_3d.apply_inverse_transfer_function(
             zyx_tensor,
             (U.to(device), S.to(device), Vh.to(device)),
+            taper_weights=taper_w,
+            phase_only=True,
             **settings.apply_inverse.to_model_kwargs(),
         )
     # [phase only, 3]
@@ -366,10 +427,15 @@ def reconstruct(
     recon_dim: Literal[2, 3],
     settings: Settings = None,
     device: str | torch.device | None = None,
+    *,
+    auto_z_focus_offset: bool = False,
+    z_focus_search_slices: float = 3.0,
 ) -> xr.DataArray:
     """Reconstruct phase from brightfield data.
 
-    Convenience function that chains ``compute_transfer_function`` and
+    For 2D Tikhonov reconstruction, uses the fast closed-form 2x2 Hermitian
+    Gram + half-plane ``rfft2`` streaming path (zero SVDs, bounded VRAM).
+    For 3D (or non-Tikhonov), chains ``compute_transfer_function`` and
     ``apply_inverse_transfer_function``.
 
     Parameters
@@ -382,6 +448,11 @@ def reconstruct(
         Phase reconstruction settings. Uses defaults if None.
     device : str, torch.device, or None
         Compute device. None = CPU, "auto" = best available.
+    auto_z_focus_offset : bool, optional
+        For 2D phase, automatically estimate per-FOV ``z_focus_offset`` via
+        outlier-masked multi-tile Tenengrad search before reconstructing.
+    z_focus_search_slices : float, optional
+        Half-range in slices for ``auto_z_focus_offset``, by default 3.0.
 
     Returns
     -------
@@ -390,6 +461,33 @@ def reconstruct(
     """
     if settings is None:
         settings = Settings()
+
+    if recon_dim == 2 and settings.apply_inverse.reconstruction_algorithm == "Tikhonov":
+        s = settings.transfer_function.resolve_floats()
+        zyx = czyx_data.values[0]
+        recon = FastPhase2DReconstructor(
+            zyx_shape=zyx.shape,
+            yx_pixel_size=s.yx_pixel_size,
+            z_pixel_size=s.z_pixel_size,
+            wavelength_illumination=s.wavelength_illumination,
+            index_of_refraction_media=s.index_of_refraction_media,
+            numerical_aperture_illumination=s.numerical_aperture_illumination,
+            numerical_aperture_detection=s.numerical_aperture_detection,
+            z_focus_offset=s.z_focus_offset,
+            invert_phase_contrast=s.invert_phase_contrast,
+            regularization_strength=settings.apply_inverse.regularization_strength,
+            rim_taper=settings.apply_inverse.rim_taper,
+            apodization_rolloff=settings.apply_inverse.apodization_rolloff,
+            tilt_angle_zenith=s.tilt_angle_zenith,
+            tilt_angle_azimuth=s.tilt_angle_azimuth,
+            zernike_coefficients=s.fixed_zernike_coefficients(),
+            auto_z_focus_offset=auto_z_focus_offset,
+            z_focus_search_slices=z_focus_search_slices,
+            device=device,
+        )
+        phase_yx = recon.reconstruct(zyx)
+        ch = _output_channel_names(recon_phase=True, recon_dim=2)
+        return _wrap_output_tensor(phase_yx, ch, czyx_data, singleton_z=True)
 
     tf = compute_transfer_function(czyx_data, recon_dim, settings, device=device)
     return apply_inverse_transfer_function(czyx_data, tf, recon_dim, settings, device=device)
@@ -499,6 +597,27 @@ def optimize(
     # The final reconstruction (after optimize returns) uses the default 1e4.
     optim_steepness = 100.0
 
+    # When both polar tilt angles are optimizable and no explicit polar bounds
+    # were supplied, optimize smoothly in Cartesian (tilt_x, tilt_y) to avoid
+    # the (0, 0) polar gradient zero and 0/2pi azimuth wrap discontinuity.
+    polar_keys = ("tilt_angle_zenith", "tilt_angle_azimuth")
+    bounds_keys = set(parameter_bounds.keys()) if parameter_bounds else set()
+    use_cartesian_tilt = (
+        all(k in opt_params for k in polar_keys)
+        and not any(k in bounds_keys for k in polar_keys)
+        and method in ("adam", "nadam", "lbfgs", "nelder_mead")
+    )
+    if use_cartesian_tilt:
+        z0, lr_z = opt_params.pop("tilt_angle_zenith")
+        a0, _ = opt_params.pop("tilt_angle_azimuth")
+        seed_x = float(z0) * math.cos(float(a0))
+        seed_y = float(z0) * math.sin(float(a0))
+        if math.hypot(seed_x, seed_y) < 1e-4:
+            seed_x += min(1e-3, 0.1 * lr_z)
+            seed_y += min(0.5e-3, 0.05 * lr_z)
+        opt_params["tilt_x"] = (seed_x, lr_z)
+        opt_params["tilt_y"] = (seed_y, lr_z)
+
     # Pre-allocate z index tensor on device (avoids GPU sync per iteration)
     z_indices = -torch.arange(Z, device=device) + (Z // 2)
 
@@ -510,8 +629,14 @@ def optimize(
         na_ill = tensor_params.get("numerical_aperture_illumination", s.numerical_aperture_illumination)
         na_det = tensor_params.get("numerical_aperture_detection", s.numerical_aperture_detection)
         z_offset = tensor_params.get("z_focus_offset", s.z_focus_offset)
-        tilt_zenith = tensor_params.get("tilt_angle_zenith", s.tilt_angle_zenith)
-        tilt_azimuth = tensor_params.get("tilt_angle_azimuth", s.tilt_angle_azimuth)
+        if use_cartesian_tilt:
+            tx = tensor_params["tilt_x"]
+            ty = tensor_params["tilt_y"]
+            tilt_zenith = torch.sqrt(tx * tx + ty * ty + 1e-16)
+            tilt_azimuth = torch.atan2(ty, tx)
+        else:
+            tilt_zenith = tensor_params.get("tilt_angle_zenith", s.tilt_angle_zenith)
+            tilt_azimuth = tensor_params.get("tilt_angle_azimuth", s.tilt_angle_azimuth)
 
         # Collect Zernike coefficients from tensor_params or defaults
         zernike_coeffs = [
@@ -536,7 +661,10 @@ def optimize(
                 tilt_angle_zenith=tilt_zenith,
                 tilt_angle_azimuth=tilt_azimuth,
                 pupil_steepness=optim_steepness,
+                apodization_rolloff=settings.apply_inverse.apodization_rolloff,
+                rim_taper=settings.apply_inverse.rim_taper,
                 zernike_coefficients=zernike_arg,
+                phase_only=True,
             )
             if alternating:
                 # Index the physical positions before splitting; re-centering
@@ -575,6 +703,7 @@ def optimize(
         NA_det=s.numerical_aperture_detection,
         wavelength=s.wavelength_illumination,
         pixel_size=s.yx_pixel_size,
+        NA_ill=s.numerical_aperture_illumination,
         mask=loss_mask,
     )
 
@@ -587,8 +716,14 @@ def optimize(
     def log_extras(step, lgr, param_tensors):
         if not log_images:
             return
-        tilt_z = param_tensors.get("tilt_angle_zenith", s.tilt_angle_zenith)
-        tilt_a = param_tensors.get("tilt_angle_azimuth", s.tilt_angle_azimuth)
+        if use_cartesian_tilt:
+            tx = param_tensors["tilt_x"]
+            ty = param_tensors["tilt_y"]
+            tilt_z = torch.sqrt(tx * tx + ty * ty + 1e-16)
+            tilt_a = torch.atan2(ty, tx)
+        else:
+            tilt_z = param_tensors.get("tilt_angle_zenith", s.tilt_angle_zenith)
+            tilt_a = param_tensors.get("tilt_angle_azimuth", s.tilt_angle_azimuth)
         na_ill_t = param_tensors.get("numerical_aperture_illumination", s.numerical_aperture_illumination)
         fyy, fxx = util.generate_frequencies(yx_shape, s.yx_pixel_size)
         pupil = optics.generate_tilted_pupil(
@@ -632,10 +767,18 @@ def optimize(
     # Build updated settings
     new_tf_dict = settings.transfer_function.model_dump()
     for dotted_name, value in result.optimized_values.items():
-        if dotted_name == "log_regularization":
+        if dotted_name in ("log_regularization", "tilt_x", "tilt_y"):
             continue
         field_name = dotted_name.split(".")[-1]
         new_tf_dict[field_name] = value
+
+    if use_cartesian_tilt:
+        tx_val = float(result.optimized_values["tilt_x"])
+        ty_val = float(result.optimized_values["tilt_y"])
+        zenith_val = min(math.pi / 2, math.hypot(tx_val, ty_val))
+        azimuth_val = (math.atan2(ty_val, tx_val) % math.tau) if zenith_val > 1e-9 else 0.0
+        new_tf_dict["tilt_angle_zenith"] = zenith_val
+        new_tf_dict["tilt_angle_azimuth"] = azimuth_val
 
     inverse = settings.apply_inverse
     if log_regularization_lr:

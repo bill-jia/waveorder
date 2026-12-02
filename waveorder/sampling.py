@@ -1,6 +1,8 @@
 import numpy as np
 import torch
 
+from waveorder._pixel_size import YXPixelSize
+
 
 def transverse_nyquist(
     wavelength_emission,
@@ -109,6 +111,60 @@ def apply_transverse_apodization(fourier_filter: torch.Tensor, rolloff: float) -
         ] * raised_cosine_window(fourier_filter.shape[-1], rolloff, device=fourier_filter.device)
         return fourier_filter * window
     return fourier_filter
+
+
+def rim_taper_weights(
+    yx_shape: tuple[int, int],
+    yx_pixel_size: float | YXPixelSize,
+    wotf_cutoff: float,
+    rim_taper: float,
+    *,
+    rfft: bool = False,
+    device=None,
+) -> torch.Tensor | None:
+    """Isotropic raised-cosine apodization over the outermost ``rim_taper`` fraction
+    of ``min(wotf_cutoff, f_nyquist)``.
+
+    Suppresses both the WOTF-rim Tikhonov noise-amplification ring (~2 px woven grid
+    when ``wotf_cutoff <= f_nyquist``) and super-Nyquist +-45 deg corner lobes
+    (diagonal cross-hatch grid when ``wotf_cutoff > f_nyquist``) while leaving
+    passband biological features untouched.
+
+    Parameters
+    ----------
+    yx_shape : tuple[int, int]
+        Full spatial ``(Y, X)`` shape.
+    yx_pixel_size : float or YXPixelSize
+        Transverse pixel size in the same inverse units as ``wotf_cutoff``.
+    wotf_cutoff : float
+        Coherent WOTF frequency cutoff ``(NA_det + NA_ill) / wavelength``.
+    rim_taper : float
+        Outer rim roll-off fraction (0 disables; 0.16 recommended; capped at 0.45).
+    rfft : bool, optional
+        If True, return half-plane ``(Y, X // 2 + 1)`` weights matching ``rfft2``.
+    device : str, torch.device, or None, optional
+        Output tensor device.
+
+    Returns
+    -------
+    torch.Tensor or None
+        ``float32`` weight tensor in unshifted FFT order, or ``None`` when
+        ``rim_taper <= 0`` or non-finite.
+    """
+    taper = float(rim_taper or 0.0)
+    if taper <= 0.0 or not np.isfinite(taper):
+        return None
+    px = YXPixelSize.from_value(yx_pixel_size)
+    ny, nx = int(yx_shape[0]), int(yx_shape[1])
+    fy = torch.fft.fftfreq(ny, d=px.y, device=device)
+    fx = torch.fft.rfftfreq(nx, d=px.x, device=device) if rfft else torch.fft.fftfreq(nx, d=px.x, device=device)
+    fr = torch.hypot(fy[:, None], fx[None, :])
+    f_nyq = min(0.5 / px.y, 0.5 / px.x)
+    f_bound = min(float(wotf_cutoff), f_nyq)
+    f1 = 0.98 * f_bound
+    f0 = max(0.50 * f_bound, (0.98 - min(taper, 0.45)) * f_bound)
+    t = torch.clamp((fr - f0) / max(f1 - f0, 1e-12), 0.0, 1.0)
+    return (0.5 * (1.0 + torch.cos(torch.pi * t))).to(torch.float32)
 
 
 def nd_fourier_central_cuboid(source, target_shape):

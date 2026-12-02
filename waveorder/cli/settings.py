@@ -22,6 +22,7 @@ from waveorder.optim.losses import MidbandPowerLossSettings, _LossBaseModel
 _LOSS_TYPE_MAP = {
     "alternating_slice_correlation": "AlternatingSliceCorrelationLossSettings",
     "midband_power": "MidbandPowerLossSettings",
+    "weighted_midband_power": "WeightedMidbandPowerLossSettings",
     "total_variation": "TotalVariationLossSettings",
     "laplacian_variance": "LaplacianVarianceLossSettings",
     "normalized_variance": "NormalizedVarianceLossSettings",

@@ -8,6 +8,7 @@ from waveorder.optim.losses import (
     NormalizedVarianceLossSettings,
     SpectralFlatnessLossSettings,
     TotalVariationLossSettings,
+    WeightedMidbandPowerLossSettings,
     build_loss_fn,
 )
 
@@ -92,6 +93,8 @@ def test_all_losses_are_differentiable():
     """All loss functions support backward for both 2D and 3D."""
     settings_list = [
         MidbandPowerLossSettings(),
+        WeightedMidbandPowerLossSettings(),
+        WeightedMidbandPowerLossSettings(for_focus=True),
         TotalVariationLossSettings(),
         LaplacianVarianceLossSettings(),
         NormalizedVarianceLossSettings(),

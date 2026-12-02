@@ -42,6 +42,40 @@ class MidbandPowerLossSettings(_LossBaseModel):
     )
 
 
+class WeightedMidbandPowerLossSettings(_LossBaseModel):
+    """High-frequency-biased rational spectral power objective with tempered drift.
+
+    Maximizes a scale- and offset-invariant Hann-windowed spectral power ratio:
+
+    ``J(phi) = sum(w_num * |FFT2(phi_win)|^2) / sum(w_den * |FFT2(phi_win)|^2)``
+
+    Unlike unweighted midband power (which increases monotonically with scalar
+    regularization because low-frequency WOTF drift dominates total variance),
+    this objective weights upper-passband biological detail with a steep
+    ``t^3.8`` curve, tempers ultra-low drift (``0.018x``) in the denominator,
+    and penalizes outer WOTF-rim noise (``1.80x``), yielding a clean unimodal
+    optimum in the high-resolution sweet spot.
+
+    Parameters
+    ----------
+    midband_fractions : list[float]
+        Inner and outer fractions of ``2 * NA_det / wavelength``.
+    for_focus : bool
+        If True, use smoother passband weighting (``0.25 + 0.75 * t^1.5``)
+        better suited to coarse/fine defocus searches across large offsets.
+    """
+
+    type: Literal["weighted_midband_power"] = "weighted_midband_power"
+    midband_fractions: list[float] = Field(
+        default=[0.125, 0.25],
+        description="inner/outer fractions of cutoff frequency",
+    )
+    for_focus: bool = Field(
+        default=False,
+        description="use smoother focus-search weighting instead of steep detail weighting",
+    )
+
+
 class AlternatingSliceCorrelationLossSettings(_LossBaseModel):
     """Maximize Pearson r between phase maps from even and odd acquisition planes.
 
@@ -116,6 +150,7 @@ class SpectralFlatnessLossSettings(_LossBaseModel):
 LossSettings = Union[
     AlternatingSliceCorrelationLossSettings,
     MidbandPowerLossSettings,
+    WeightedMidbandPowerLossSettings,
     TotalVariationLossSettings,
     LaplacianVarianceLossSettings,
     NormalizedVarianceLossSettings,
@@ -129,6 +164,7 @@ def build_loss_fn(
     wavelength: float,
     pixel_size: float,
     *,
+    NA_ill: float | None = None,
     mask: Tensor | None = None,
 ):
     """Create a loss function from settings and optical parameters.
@@ -143,6 +179,9 @@ def build_loss_fn(
         Illumination/emission wavelength.
     pixel_size : float
         Object-space pixel size.
+    NA_ill : float, optional
+        Illumination numerical aperture. When provided, sets the coherent WOTF
+        cutoff ``(NA_det + NA_ill) / wavelength`` for ``weighted_midband_power``.
 
     Returns
     -------
@@ -160,6 +199,15 @@ def build_loss_fn(
             wavelength,
             pixel_size,
             loss_settings.midband_fractions,
+        )
+    elif loss_settings.type == "weighted_midband_power":
+        return _make_weighted_midband_power_loss(
+            NA_det,
+            wavelength,
+            pixel_size,
+            loss_settings.midband_fractions,
+            NA_ill=NA_ill,
+            for_focus=loss_settings.for_focus,
         )
     elif loss_settings.type == "total_variation":
         return _make_total_variation_loss()
@@ -248,6 +296,100 @@ def _make_midband_power_loss(NA_det, wavelength, pixel_size, midband_fractions):
         if loss.ndim > 0:
             loss = loss.mean()
         return loss
+
+    return loss_fn
+
+
+def _make_weighted_midband_power_loss(
+    NA_det: float,
+    wavelength: float,
+    pixel_size,
+    midband_fractions: list[float],
+    *,
+    NA_ill: float | None = None,
+    for_focus: bool = False,
+):
+    import numpy as np
+
+    from waveorder._pixel_size import YXPixelSize
+
+    px = YXPixelSize.from_value(pixel_size)
+    cutoff = 2.0 * float(NA_det) / float(wavelength)
+    wotf_cutoff = (float(NA_det) + float(NA_ill)) / float(wavelength) if NA_ill is not None else None
+    f_nyq = min(0.5 / px.y, 0.5 / px.x)
+    low_f = float(midband_fractions[0]) * cutoff
+    high_f = float(midband_fractions[1]) * cutoff
+    if high_f > f_nyq + 1e-9:
+        raise ValueError("The mid-band extends above Nyquist. Lower its upper fraction.")
+
+    cache: dict[tuple[int, int, torch.device], tuple[Tensor, Tensor, Tensor, Tensor]] = {}
+
+    def _get_weights(ny: int, nx: int, device: torch.device):
+        key = (ny, nx, device)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        fy = np.fft.fftfreq(ny, px.y)
+        fx = np.fft.fftfreq(nx, px.x)
+        fr = np.hypot(fy[:, None], fx[None, :])
+        band = (fr > low_f) & (fr < high_f)
+        if not band.any():
+            raise ValueError("The mid-band has no FFT bins. Widen the band or increase the crop.")
+
+        window = np.outer(np.hanning(ny), np.hanning(nx))
+        f_wotf = float(wotf_cutoff) if wotf_cutoff is not None else cutoff
+        f_bound = min(f_wotf, f_nyq)
+
+        if for_focus:
+            t = np.clip((fr - low_f) / max(high_f - low_f, 1e-12), 0.0, 1.0)
+            w_num = np.where(band, 0.25 + 0.75 * (t**1.5), 0.0)
+            w_den = np.ones_like(fr, dtype=np.float64)
+            w_den[0, 0] = 0.0
+        else:
+            if wotf_cutoff is not None:
+                f_top = min(0.78 * f_bound, max(high_f, 0.72 * f_bound))
+            else:
+                f_top = high_f
+            f_drift = max(0.025 * f_bound, min(0.045 * f_bound, 0.35 * low_f))
+
+            w_num = np.zeros_like(fr, dtype=np.float64)
+            in_cell = (fr >= f_drift) & (fr < low_f)
+            in_main = (fr >= low_f) & (fr <= f_top)
+            t = np.clip((fr - low_f) / max(f_top - low_f, 1e-12), 0.0, 1.0)
+            w_num[in_cell] = 0.012
+            w_num[in_main] = 0.018 + 0.982 * (t[in_main] ** 3.8)
+            w_num[0, 0] = 0.0
+
+            w_den = np.ones_like(fr, dtype=np.float64)
+            w_den[(fr > 0) & (fr < f_drift)] = 0.018
+            rim_start = max(f_top + 1e-9, 0.80 * f_bound) if wotf_cutoff is not None else f_top + 1e-9
+            w_den[fr > f_top] = 1.20
+            w_den[fr >= rim_start] = 1.80
+            w_den[0, 0] = 0.0
+
+        win_t = torch.as_tensor(window, dtype=torch.float32, device=device)
+        win_sum = win_t.sum().clamp_min(1e-12)
+        wn_t = torch.as_tensor(w_num, dtype=torch.float32, device=device)
+        wd_t = torch.as_tensor(w_den, dtype=torch.float32, device=device)
+        cache[key] = (win_t, win_sum, wn_t, wd_t)
+        return cache[key]
+
+    def _score_2d(img: Tensor) -> Tensor:
+        ny, nx = img.shape[-2], img.shape[-1]
+        win_t, win_sum, wn_t, wd_t = _get_weights(ny, nx, img.device)
+        mean = (img * win_t).sum(dim=(-2, -1), keepdim=True) / win_sum
+        centered = (img - mean) * win_t
+        power = torch.abs(torch.fft.fft2(centered)) ** 2
+        num = (wn_t * power).sum(dim=(-2, -1))
+        den = (wd_t * power).sum(dim=(-2, -1)).clamp_min(1e-20)
+        return -(num / den)
+
+    def loss_fn(recon: Tensor) -> Tensor:
+        val = _score_2d(recon.float())
+        if val.ndim > 0:
+            val = val.mean()
+        return val
 
     return loss_fn
 

@@ -181,7 +181,7 @@ def _tilted_midband_correlation(tilt_angle_azimuth_recon, decomposition):
     return float(np.corrcoef(banded[0], banded[1])[0, 1])
 
 
-@pytest.mark.parametrize("decomposition", ("svd", "per_channel"))
+@pytest.mark.parametrize("decomposition", ("gram", "svd", "per_channel"))
 def test_tilted_round_trip(decomposition):
     """Data simulated at a tilt must be recovered at the SAME tilt.
 

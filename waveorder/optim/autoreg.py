@@ -914,3 +914,149 @@ def warn_all(result: AutoRegResult) -> None:
     """
     for message in result.warnings:
         warnings.warn(message, AutoRegularizationWarning, stacklevel=2)
+
+
+def build_regularization_grid(regularization: float, s2_max: float | None = None) -> list[float]:
+    """Build a multi-decade log-spaced regularization sweep anchored to optical ``S_phase^2``.
+
+    When ``s2_max`` (peak squared phase singular value) is supplied, returns 15
+    log-spaced strengths across ``[2e-4 * s2_max, 0.65 * s2_max]`` plus the
+    starting value (deduplicated in log space), allowing single-pass convergence
+    from any starting regularization.
+    """
+    import math
+
+    reg0 = float(np.clip(regularization, 1e-6, 1.0))
+    if s2_max is not None and np.isfinite(s2_max) and s2_max > 0:
+        base = np.clip(float(s2_max) * np.geomspace(2e-4, 0.65, 15), 1e-6, 1.0)
+        mandatory = [reg0]
+    else:
+        base = np.geomspace(1e-4, 0.25, 13)
+        mandatory = [float(np.clip(reg0 * f, 1e-6, 1.0)) for f in (0.25, 0.5, 1.0, 2.0, 4.0)]
+
+    kept = list(dict.fromkeys(mandatory))
+    for cand in base:
+        val = float(cand)
+        if all(abs(math.log(val / m)) > 0.04 for m in kept):
+            kept.append(val)
+    return sorted(kept)
+
+
+def select_regularization_2d(
+    zyx_data: np.ndarray | Tensor,
+    yx_pixel_size: float,
+    z_pixel_size: float,
+    wavelength_illumination: float,
+    index_of_refraction_media: float,
+    numerical_aperture_illumination: float,
+    numerical_aperture_detection: float,
+    *,
+    regularization_init: float = 0.01,
+    z_focus_offset: float = 0.0,
+    invert_phase_contrast: bool = False,
+    tilt_angle_zenith: float = 0.0,
+    tilt_angle_azimuth: float = 0.0,
+    rim_taper: float = 0.16,
+    midband_fractions: tuple[float, float] = (0.125, 0.25),
+    crop_size: int = CROP_SIZE,
+    zernike_coefficients: list | None = None,
+    device: str | torch.device | None = None,
+) -> AutoRegResult:
+    """Fast multi-decade 2D phase regularization sweep anchored to ``S_phase,max^2``.
+
+    Builds the 2D WOTF and 2x2 Hermitian Gram matrix once on a high-contrast crop,
+    then scores every candidate regularization in :func:`build_regularization_grid`
+    with :class:`~waveorder.optim.losses.WeightedMidbandPowerLossSettings` and
+    fused ``rim_taper`` apodization.
+    """
+    from waveorder import sampling
+    from waveorder.device import resolve_device
+    from waveorder.models import isotropic_thin_3d as itd
+    from waveorder.optim.losses import WeightedMidbandPowerLossSettings, build_loss_fn
+
+    dev = resolve_device(device)
+    data_t = (
+        zyx_data
+        if isinstance(zyx_data, Tensor)
+        else torch.as_tensor(np.asarray(zyx_data, dtype=np.float32))
+    )
+    nz, Y, X = data_t.shape
+    if max(Y, X) > crop_size:
+        rois = itd.select_focus_rois(data_t, crop_px=min(crop_size, Y, X), max_tiles=1)
+        y0, x0 = rois[0]
+        size = min(crop_size, Y, X)
+        crop = data_t[:, y0 : y0 + size, x0 : x0 + size]
+    else:
+        y0, x0, size = 0, 0, min(Y, X)
+        crop = data_t
+
+    crop_yx = (int(crop.shape[1]), int(crop.shape[2]))
+    with torch.no_grad():
+        ws = itd.OpticalWorkspace(
+            crop_yx,
+            yx_pixel_size,
+            wavelength_illumination,
+            index_of_refraction_media,
+            numerical_aperture_illumination,
+            numerical_aperture_detection,
+            tilt_angle_zenith=tilt_angle_zenith,
+            tilt_angle_azimuth=tilt_angle_azimuth,
+            device=dev,
+            zernike_coefficients=zernike_coefficients,
+        )
+        a_tf, p_tf, g00, g11, g01, an, pn, s2_max = itd.calculate_wotf_and_gram(
+            ws, nz, z_pixel_size, z_focus_offset, invert_phase_contrast, batch_z=nz
+        )
+        wotf_cut = (float(numerical_aperture_detection) + float(numerical_aperture_illumination)) / float(
+            wavelength_illumination
+        )
+        taper_spec = (
+            sampling.rim_taper_weights(
+                crop_yx, yx_pixel_size, wotf_cut, rim_taper, rfft=ws.half_plane, device=dev
+            )
+            if rim_taper > 0.0
+            else None
+        )
+        loss_fn = build_loss_fn(
+            WeightedMidbandPowerLossSettings(midband_fractions=list(midband_fractions), for_focus=False),
+            NA_det=float(numerical_aperture_detection),
+            wavelength=float(wavelength_illumination),
+            pixel_size=yx_pixel_size,
+            NA_ill=float(numerical_aperture_illumination),
+        )
+
+        # Pre-transform crop once; reuse spectrum across all candidate strengths
+        crop_f = crop.to(device=dev, dtype=torch.float32)
+        means = torch.clamp(crop_f.mean(dim=(-2, -1), keepdim=True), min=1e-12)
+        y_norm = crop_f / means - 1.0
+        y_hat = torch.fft.rfft2(y_norm) if ws.half_plane else torch.fft.fft2(y_norm)
+
+        strengths = np.asarray(build_regularization_grid(regularization_init, s2_max=s2_max), dtype=np.float64)
+        scores = np.empty(len(strengths), dtype=np.float64)
+        for idx, reg in enumerate(strengths):
+            f_phase = itd.gram_to_phase_filter(
+                ws, a_tf, p_tf, g00, g11, g01, an, pn, float(reg), taper_spec=taper_spec
+            )
+            out_spec = torch.sum(f_phase * y_hat, dim=0)
+            phase_yx = torch.fft.irfft2(out_spec, s=crop_yx) if ws.half_plane else torch.fft.ifft2(out_spec).real
+            scores[idx] = float(-loss_fn(phase_yx).item())
+
+    best_idx = int(np.argmax(scores))
+    best_reg = float(strengths[best_idx])
+    messages: list[str] = []
+    if best_idx in (0, len(strengths) - 1):
+        edge = "lower" if best_idx == 0 else "upper"
+        messages.append(
+            f"the weighted_midband_power pick landed on the {edge} end of the sweep ({best_reg:.4g})"
+        )
+    return AutoRegResult(
+        regularization_strength=best_reg,
+        index=best_idx,
+        rule="weighted_midband_power",
+        regularization_strengths=strengths,
+        transfer_function_peak_squared=float(s2_max),
+        lambda_over_h2max=best_reg / max(float(s2_max), 1e-30),
+        crop=(y0, x0, size),
+        scores=scores,
+        warnings=messages,
+    )

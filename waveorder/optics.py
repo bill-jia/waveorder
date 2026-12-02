@@ -892,7 +892,14 @@ def compute_weak_object_transfer_function_2d(illumination_pupil, detection_pupil
     P_hat = torch.fft.fft2(detection_pupil)
 
     H1 = torch.fft.ifft2(torch.conj(SP_hat) * P_hat)
-    H2 = torch.fft.ifft2(SP_hat * torch.conj(P_hat))
+    # Exact 2D DFT conjugate-reflection identity:
+    # ifft2(conj(C))[y, x] == conj(ifft2(C)[(-y) % M, (-x) % N])
+    # Eliminates one full 2D IFFT (25% fewer FFTs) with exact parity for any
+    # complex/tilted/aberrated pupil and full autograd support.
+    M, N = H1.shape[-2], H1.shape[-1]
+    neg_y = (-torch.arange(M, device=H1.device)) % M
+    neg_x = (-torch.arange(N, device=H1.device)) % N
+    H2 = torch.conj(H1[..., neg_y[:, None], neg_x[None, :]])
     inv_I_norm = 1 / torch.sum(
         illumination_pupil * detection_pupil * torch.conj(detection_pupil),
         dim=(-2, -1),

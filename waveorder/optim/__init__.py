@@ -12,14 +12,16 @@ from waveorder.optim.autoreg import (
     AutoRegularizationIgnoredWarning,
     AutoRegularizationSettings,
     AutoRegularizationWarning,
+    build_regularization_grid,
     save_sweep_montage,
     select_crop,
     select_regularization,
+    select_regularization_2d,
 )
 from waveorder.optim.benchmark import benchmark_optimizers
 from waveorder.optim.cache import TransferFunctionCache
 from waveorder.optim.logging import NullLogger, OptimLogger, PrintLogger, TensorBoardLogger
-from waveorder.optim.losses import LossSettings, build_loss_fn
+from waveorder.optim.losses import LossSettings, WeightedMidbandPowerLossSettings, build_loss_fn
 from waveorder.optim.optimize import OptimizationResult, optimize_reconstruction
 
 __all__ = [
@@ -29,8 +31,10 @@ __all__ = [
     "AutoRegularizationWarning",
     "CacheSpec",
     "TransferFunctionCache",
+    "WeightedMidbandPowerLossSettings",
     "benchmark_optimizers",
     "build_loss_fn",
+    "build_regularization_grid",
     "LossSettings",
     "OptimizableFloat",
     "OptimizableValue",
@@ -45,4 +49,5 @@ __all__ = [
     "save_sweep_montage",
     "select_crop",
     "select_regularization",
+    "select_regularization_2d",
 ]
