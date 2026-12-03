@@ -473,3 +473,111 @@ def test_select_focus_rois_finds_sparse_blindgap_cell_and_guards_empty_fov():
     )
     assert abs(bank.estimate_offset(sparse_stack) - true_off) < 0.20
     assert bank.estimate_offset(empty_stack) == pytest.approx(0.0)
+
+
+def test_phase2d_qc_metrics_and_focus_from_phase2d():
+    """Verify compute_phase2d_qc_metrics distinguishes sharp positive phase, inverted polarity,
+    blurred defocus, and high-frequency Nyquist grid artifacts, and focus_from_phase2d recovers sub-slice focus."""
+    from waveorder import focus
+    from waveorder.api import phase
+    from waveorder.optim import OptimizableFloat
+    from waveorder.optim.losses import NormalizedTenengradLossSettings
+
+    nz, yx = 11, 256
+    pixel_um, dz_um, n_media, wl_um = 0.209, 1.031, 1.333, 0.532
+    z_px = dz_um * n_media
+    na_det, na_ill = 0.75, 0.65
+    true_off = -0.85
+
+    yy, xx = np.indices((yx, yx))
+    gt = np.zeros((yx, yx), dtype=np.float32)
+    for cy, cx, ry, rx, amp in [(90, 96, 18, 12, 1.4), (164, 150, 15, 15, 1.8), (120, 180, 10, 8, 1.1)]:
+        gt[(((yy - cy) / ry) ** 2 + ((xx - cx) / rx) ** 2) < 1.0] = amp
+
+    zp = (nz // 2 - torch.arange(nz, dtype=torch.float32) + true_off) * z_px
+    af, pf = itd.calculate_transfer_function((yx, yx), pixel_um, zp, wl_um, n_media, na_ill, na_det)
+    zyx = (itd.apply_transfer_function(torch.zeros((yx, yx)), torch.tensor(gt), af, pf) - 9.0).numpy()
+
+    in_focus_idx, diag = focus.focus_from_phase2d(
+        zyx,
+        NA_det=na_det,
+        NA_ill=na_ill,
+        lambda_ill=wl_um,
+        pixel_size=pixel_um,
+        z_pixel_size=z_px,
+        index_of_refraction_media=n_media,
+        return_statistics=True,
+    )
+    assert abs(in_focus_idx - (nz // 2 + true_off)) < 0.20
+    assert diag["focus_prominence"] > 1.25
+    assert not diag["empty_fov_guard"]
+
+    recon = itd.FastPhase2DReconstructor(
+        (nz, yx, yx),
+        pixel_um,
+        z_px,
+        wl_um,
+        n_media,
+        na_ill,
+        na_det,
+        regularization_strength=1e-3,
+        rim_taper=0.16,
+        auto_z_focus_offset=True,
+    )
+    ph_good, info = recon.reconstruct(zyx, return_focus_info=True)
+    qc_good = itd.compute_phase2d_qc_metrics(
+        ph_good,
+        yx_pixel_size=pixel_um,
+        wavelength_illumination=wl_um,
+        numerical_aperture_detection=na_det,
+        numerical_aperture_illumination=na_ill,
+        dz_um=dz_um,
+        focus_info=info,
+    )
+    qc_inv = itd.compute_phase2d_qc_metrics(
+        -ph_good,
+        yx_pixel_size=pixel_um,
+        wavelength_illumination=wl_um,
+        numerical_aperture_detection=na_det,
+        numerical_aperture_illumination=na_ill,
+        dz_um=dz_um,
+    )
+    checker = torch.tensor(((-1.0) ** (yy + xx)) * 0.35, dtype=torch.float32, device=ph_good.device)
+    qc_grid = itd.compute_phase2d_qc_metrics(
+        ph_good + checker,
+        yx_pixel_size=pixel_um,
+        wavelength_illumination=wl_um,
+        numerical_aperture_detection=na_det,
+        numerical_aperture_illumination=na_ill,
+        dz_um=dz_um,
+    )
+    assert qc_good["phase_p98_p02_rad"] > 0.5
+    assert qc_good["phase_skewness"] > 0.2
+    assert qc_inv["phase_skewness"] < -0.2
+    assert qc_grid["rim_to_midband_ratio"] > 5.0 * qc_good["rim_to_midband_ratio"]
+
+    # Also verify phase.optimize works with NormalizedTenengradLossSettings on z_focus_offset
+    import xarray as xr
+
+    da = xr.DataArray(zyx[None, :, 64:192, 64:192], dims=("c", "z", "y", "x"))
+    opt_settings = phase.Settings(
+        transfer_function=phase.TransferFunctionSettings(
+            wavelength_illumination=wl_um,
+            yx_pixel_size=pixel_um,
+            z_pixel_size=z_px,
+            z_focus_offset=OptimizableFloat(init=-0.5, lr=0.25),
+            numerical_aperture_illumination=na_ill,
+            numerical_aperture_detection=na_det,
+            index_of_refraction_media=n_media,
+        ),
+        apply_inverse=phase.ApplyInverseSettings(regularization_strength=3e-3, rim_taper=0.16),
+    )
+    fitted, _ = phase.optimize(
+        da,
+        recon_dim=2,
+        settings=opt_settings,
+        method="grid_search",
+        grid_points=5,
+        loss_settings=NormalizedTenengradLossSettings(),
+    )
+    assert abs(float(fitted.transfer_function.z_focus_offset) - true_off) < 0.35

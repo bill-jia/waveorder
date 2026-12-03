@@ -147,10 +147,36 @@ class SpectralFlatnessLossSettings(_LossBaseModel):
     )
 
 
+class NormalizedTenengradLossSettings(_LossBaseModel):
+    """Maximize spatially masked, axial-Nyquist-bandlimited Normalized Tenengrad.
+
+    Computes ``Mean_W(|grad(phi_bp)|^2) / Var_W(phi_hp)`` in real space after a
+    smooth radial bandpass ``bp_spec``, making it scale-invariant, immune to
+    discrete Z-sampling sawtooth beating (when ``dz_um`` is provided), penalizing
+    out-of-band sensor noise in the denominator, and supporting both adaptive
+    mitotic-sphere outlier masking and explicit boolean spatial ROI masks.
+
+    Designed for ``z_focus_offset`` and low-order aberration optimization (not
+    for scalar ``regularization_strength`` tuning, where ``weighted_midband_power``
+    should be used).
+    """
+
+    type: Literal["normalized_tenengrad"] = "normalized_tenengrad"
+    dz_um: float | None = Field(
+        default=None,
+        description="optional physical axial step (um) used to cap the passband below axial Nyquist",
+    )
+    mitotic_outlier_mask: bool = Field(
+        default=True,
+        description="dilate-mask compact extreme high-phase mitotic spheres / floating debris",
+    )
+
+
 LossSettings = Union[
     AlternatingSliceCorrelationLossSettings,
     MidbandPowerLossSettings,
     WeightedMidbandPowerLossSettings,
+    NormalizedTenengradLossSettings,
     TotalVariationLossSettings,
     LaplacianVarianceLossSettings,
     NormalizedVarianceLossSettings,
@@ -191,8 +217,20 @@ def build_loss_fn(
     """
     if isinstance(loss_settings, AlternatingSliceCorrelationLossSettings):
         return _make_alternating_loss(pixel_size, loss_settings.band_cycles_per_um, mask)
+    if isinstance(loss_settings, NormalizedTenengradLossSettings):
+        return _make_normalized_tenengrad_loss(
+            NA_det,
+            wavelength,
+            pixel_size,
+            NA_ill=NA_ill,
+            dz_um=loss_settings.dz_um,
+            mitotic_outlier_mask=loss_settings.mitotic_outlier_mask,
+            mask=mask,
+        )
     if mask is not None:
-        raise ValueError("A spatial mask is supported for alternating_slice_correlation only")
+        raise ValueError(
+            "A spatial mask is supported for alternating_slice_correlation and normalized_tenengrad only"
+        )
     if loss_settings.type == "midband_power":
         return _make_midband_power_loss(
             NA_det,
@@ -476,5 +514,115 @@ def _make_spectral_flatness_loss(NA_det, wavelength, pixel_size, midband_fractio
             return -_flatness_2d(recon)
         vals = torch.stack([_flatness_2d(recon[z]) for z in range(recon.shape[0])])
         return -vals.mean()
+
+    return loss_fn
+
+
+def _make_normalized_tenengrad_loss(
+    NA_det: float,
+    wavelength: float,
+    pixel_size,
+    *,
+    NA_ill: float | None = None,
+    dz_um: float | None = None,
+    mitotic_outlier_mask: bool = True,
+    mask: Tensor | None = None,
+):
+    import math
+    import torch.nn.functional as F
+    from waveorder._pixel_size import YXPixelSize
+
+    px = YXPixelSize.from_value(pixel_size)
+    max_px = max(float(px.y), float(px.x))
+    min_px = min(float(px.y), float(px.x))
+    na_d = float(NA_det)
+    na_i = float(NA_ill) if NA_ill is not None else na_d
+    wl = float(wavelength)
+    f_nyq = 0.5 / max_px
+    f_wotf = (na_d + na_i) / wl
+    f_bound = min(f_wotf, f_nyq)
+    if dz_um is not None and dz_um > 0:
+        f_axial_safe = 0.5 / max(float(dz_um) * na_d, 1e-6)
+        f_hi = min(0.75 * f_bound, 1.15 * f_axial_safe)
+    else:
+        f_hi = 0.75 * f_bound
+
+    spec_cache: dict[tuple[int, int, torch.device], tuple[Tensor, Tensor, Tensor, int]] = {}
+
+    def _get_filters(ny: int, nx: int, dev: torch.device):
+        key = (ny, nx, dev)
+        cached = spec_cache.get(key)
+        if cached is not None:
+            return cached
+        fy = torch.fft.fftfreq(ny, float(px.y), device=dev)[:, None]
+        fx = torch.fft.fftfreq(nx, float(px.x), device=dev)[None, :]
+        fr = torch.hypot(fy, fx)
+        f_fund = 1.5 / (max(ny, nx) * max_px)
+        hp = 0.5 * (1.0 - torch.cos(math.pi * torch.clamp((fr - 0.5 * f_fund) / max(f_fund, 1e-6), 0.0, 1.0)))
+        lp = 0.5 * (1.0 + torch.cos(math.pi * torch.clamp((fr - 0.68 * f_hi) / max(0.36 * f_hi, 1e-6), 0.0, 1.0)))
+        hp_spec = hp.to(torch.float32)
+        hp_spec[0, 0] = 0.0
+        bp_spec = (hp * lp).to(torch.float32)
+        bp_spec[0, 0] = 0.0
+
+        min_dim = min(ny, nx)
+        border = min(14, max(2, min_dim // 16)) if min_dim >= 32 else 1
+        interior = torch.zeros((ny - 1, nx - 1), dtype=torch.float32, device=dev)
+        if ny - 1 - border > border and nx - 1 - border > border:
+            interior[border : ny - 1 - border, border : nx - 1 - border] = 1.0
+        else:
+            interior.fill_(1.0)
+        cone_px = max(3, min(24, round(3.0 * (float(dz_um) if dz_um else 1.0) * 0.5 / max(min_px, 1e-3))))
+        cone_px = min(cone_px, max(1, min_dim // 6))
+        spec_cache[key] = (bp_spec, hp_spec, interior, int(cone_px))
+        return spec_cache[key]
+
+    def _score_batch(imgs: Tensor, roi_mask: Tensor | None) -> Tensor:
+        # imgs: (B, Y, X)
+        B, ny, nx = imgs.shape
+        bp_spec, hp_spec, interior, cp = _get_filters(ny, nx, imgs.device)
+        spec = torch.fft.fft2(imgs.float())
+        phi_bp = torch.fft.ifft2(spec * bp_spec[None]).real
+        phi_hp = torch.fft.ifft2(spec * hp_spec[None]).real
+
+        with torch.no_grad():
+            w = interior[None].expand(B, -1, -1).clone()
+            if mitotic_outlier_mask and min(ny, nx) >= 16:
+                abs_p = imgs.detach().float().abs()
+                q98 = torch.quantile(abs_p.flatten(-2), 0.98, dim=-1)[:, None, None]
+                thresh = torch.clamp(3.5 * q98, min=1.8, max=5.5)
+                outlier = (abs_p > thresh).to(torch.float32)
+                dil = F.max_pool2d(outlier[:, None], kernel_size=2 * cp + 1, stride=1, padding=cp)[:, 0]
+                clean = (dil[:, :-1, :-1] < 0.5).to(torch.float32) * w
+                valid_frac = clean.mean(dim=(-2, -1), keepdim=True)
+                w = torch.where(valid_frac >= 0.25, clean, w)
+            if roi_mask is not None:
+                rm = torch.as_tensor(roi_mask, device=imgs.device)
+                if rm.dtype != torch.bool:
+                    raise ValueError("mask must be a boolean tensor")
+                if rm.shape == (ny, nx):
+                    rm_sub = (rm[:-1, :-1] & rm[:-1, 1:] & rm[1:, :-1]).to(torch.float32)[None].expand(B, -1, -1)
+                elif rm.shape == (B, ny, nx):
+                    rm_sub = (rm[:, :-1, :-1] & rm[:, :-1, 1:] & rm[:, 1:, :-1]).to(torch.float32)
+                else:
+                    raise ValueError(f"mask shape {tuple(rm.shape)} must match {(ny, nx)} or {(B, ny, nx)}")
+                w = w * rm_sub
+
+        w_sum = torch.clamp(w.sum(dim=(-2, -1)), min=1.0)
+        gx = phi_bp[:, :-1, 1:] - phi_bp[:, :-1, :-1]
+        gy = phi_bp[:, 1:, :-1] - phi_bp[:, :-1, :-1]
+        g_energy = ((gx * gx + gy * gy) * w).sum(dim=(-2, -1)) / w_sum
+
+        sub_hp = phi_hp[:, :-1, :-1]
+        p_mean = (sub_hp * w).sum(dim=(-2, -1), keepdim=True) / w_sum[:, None, None]
+        p_var = torch.clamp((((sub_hp - p_mean) ** 2) * w).sum(dim=(-2, -1)) / w_sum, min=1e-12)
+        return -(g_energy / p_var)
+
+    def loss_fn(recon: Tensor) -> Tensor:
+        if recon.ndim == 2:
+            return _score_batch(recon.unsqueeze(0), mask).squeeze(0)
+        if recon.ndim == 3:
+            return _score_batch(recon, mask).mean()
+        raise ValueError(f"Expected 2D or 3D reconstruction tensor, got shape {tuple(recon.shape)}")
 
     return loss_fn

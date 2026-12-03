@@ -762,8 +762,8 @@ class FocusOffsetBank:
         self.cone_px = int(min(36, max(12, round(cone_um / max(min_px, 1e-3)))))
 
     @torch.no_grad()
-    def estimate_offset_with_stats(self, zyx: np.ndarray | Tensor) -> tuple[float, float, float]:
-        """Return ``(best_offset_slices, pre_objective, post_objective)``."""
+    def estimate_offset_with_diagnostics(self, zyx: np.ndarray | Tensor) -> dict[str, float | bool | int]:
+        """Estimate continuous monolayer focus offset and return focus-lock QC diagnostics."""
         arr = zyx.detach().cpu().numpy() if isinstance(zyx, Tensor) else np.asarray(zyx)
         rois = select_focus_rois(arr, crop_px=self.crop_px, max_tiles=self.max_tiles)
         crops = np.stack(
@@ -811,16 +811,33 @@ class FocusOffsetBank:
         g_norm = tile_scores / torch.clamp(tile_scores.mean(dim=-1, keepdim=True), min=1e-20)
         if g_norm.shape[0] >= 3:
             scores = g_norm.median(dim=0).values.cpu().numpy()
+            raw_curve = tile_scores.median(dim=0).values.cpu().numpy()
         else:
             scores = g_norm.mean(dim=0).cpu().numpy()
+            raw_curve = tile_scores.mean(dim=0).cpu().numpy()
 
         pre_obj = float(scores[k_mid])
+        min_obj = max(float(np.min(scores)), 1e-12)
+        max_obj = float(np.max(scores))
+        prominence = max_obj / min_obj
+        center_off = float(self.offsets[k_mid])
+        span = float(abs(self.offsets[-1] - center_off))
         # Guard completely cell-free FOVs (pure shot noise -> flat objective curve across Z)
-        if float(np.max(scores)) < 1.10 * max(float(np.min(scores)), 1e-12):
-            return float(self.offsets[k_mid]), pre_obj, pre_obj
+        if max_obj < 1.10 * min_obj:
+            return {
+                "z_focus_offset": center_off,
+                "pre_objective": pre_obj,
+                "post_objective": pre_obj,
+                "focus_prominence": float(prominence),
+                "focus_raw_sharpness": float(raw_curve[k_mid]),
+                "focus_at_limit": False,
+                "n_focus_rois": int(len(rois)),
+                "empty_fov_guard": True,
+            }
         k_best = int(np.argmax(scores))
         best_off = float(self.offsets[k_best])
         post_obj = float(scores[k_best])
+        raw_sharpness = float(raw_curve[k_best])
         if 0 < k_best < len(scores) - 1:
             s_m, s_0, s_p = float(scores[k_best - 1]), float(scores[k_best]), float(scores[k_best + 1])
             denom = s_m - 2.0 * s_0 + s_p
@@ -829,10 +846,159 @@ class FocusOffsetBank:
                 step = float(self.offsets[1] - self.offsets[0])
                 best_off += delta * step
                 post_obj = max(post_obj, float(s_0 + 0.5 * (s_p - s_m) * delta + 0.5 * denom * delta * delta))
-        return best_off, pre_obj, post_obj
+        prominence = float(post_obj / min_obj)
+        at_limit = bool(abs(best_off - center_off) >= max(span - 1e-3, 1e-6))
+        return {
+            "z_focus_offset": best_off,
+            "pre_objective": pre_obj,
+            "post_objective": post_obj,
+            "focus_prominence": prominence,
+            "focus_raw_sharpness": raw_sharpness,
+            "focus_at_limit": at_limit,
+            "n_focus_rois": int(len(rois)),
+            "empty_fov_guard": False,
+        }
+
+    @torch.no_grad()
+    def estimate_offset_with_stats(self, zyx: np.ndarray | Tensor) -> tuple[float, float, float]:
+        """Return ``(best_offset_slices, pre_objective, post_objective)``."""
+        diag = self.estimate_offset_with_diagnostics(zyx)
+        return float(diag["z_focus_offset"]), float(diag["pre_objective"]), float(diag["post_objective"])
 
     def estimate_offset(self, zyx: np.ndarray | Tensor) -> float:
         return self.estimate_offset_with_stats(zyx)[0]
+
+
+def compute_phase2d_qc_metrics(
+    phase_yx: np.ndarray | Tensor,
+    *,
+    yx_pixel_size: float | YXPixelSize,
+    wavelength_illumination: float,
+    numerical_aperture_detection: float,
+    numerical_aperture_illumination: float | None = None,
+    dz_um: float | None = None,
+    focus_info: Mapping | None = None,
+    bf_rms: float | None = None,
+) -> dict[str, float | bool | int | None]:
+    """Compute complementary 2D phase reconstruction quality-control metrics.
+
+    Combines four orthogonal QC signals so none of a single metric's blind spots
+    can hide a bad reconstruction:
+
+    1. **Focus sharpness & Z-lock prominence** (``bandlimited_tenengrad``,
+       ``focus_prominence``, ``focus_at_limit``): detects defocus, empty FOVs,
+       and autofocus/stage run-out.
+    2. **Quantitative phase amplitude & polarity** (``phase_p98_p02_rad``,
+       ``phase_std_rad``, ``phase_skewness``): detects missing cells, washed-out
+       contrast, and inverted phase contrast (``phase_skewness < 0``).
+    3. **High-frequency rim-to-midband noise ratio** (``rim_to_midband_ratio``):
+       catches WOTF-rim grid artifacts and under-regularized sensor shot noise
+       above the focus passband.
+    4. **Forward-model residual** (``bf_rms``, optional): catches optical/hardware
+       mismatch (dead LEDs, saturated frames, wrong NA).
+    """
+    px = YXPixelSize.from_value(yx_pixel_size)
+    max_px = max(float(px.y), float(px.x))
+    na_det = float(numerical_aperture_detection)
+    na_ill = float(numerical_aperture_illumination) if numerical_aperture_illumination is not None else na_det
+    wl_um = float(wavelength_illumination)
+
+    with torch.no_grad():
+        t_img = (
+            phase_yx.detach().to(torch.float32)
+            if isinstance(phase_yx, Tensor)
+            else torch.as_tensor(np.asarray(phase_yx), dtype=torch.float32)
+        )
+        ny, nx = t_img.shape[-2], t_img.shape[-1]
+        # Sample evenly strided pixels for global amplitude/skewness quantiles when >16M elements
+        flat = t_img.reshape(-1)
+        if flat.numel() > (1 << 22):
+            stride = flat.numel() // (1 << 22) + 1
+            flat_sub = flat[::stride]
+        else:
+            flat_sub = flat
+        q02, q98 = torch.quantile(flat_sub, torch.tensor([0.02, 0.98], device=t_img.device))
+        p98_p02 = float((q98 - q02).item())
+        mean_val = flat_sub.mean()
+        centered_all = flat_sub - mean_val
+        std_val = float(torch.sqrt(torch.clamp((centered_all * centered_all).mean(), min=1e-24)).item())
+        skew_val = float(((centered_all**3).mean() / max(std_val**3, 1e-24)).item())
+
+        # Extract native-resolution patches (up to 4 quadrant centers of 512x512) so Nyquist
+        # frequencies are preserved without full-4K FFT overhead.
+        patch_sz = min(512, ny, nx)
+        if patch_sz > 32 and patch_sz % 2 == 1:
+            patch_sz -= 1
+        if ny > patch_sz * 2 and nx > patch_sz * 2:
+            ys = [ny // 4 - patch_sz // 2, (3 * ny) // 4 - patch_sz // 2]
+            xs = [nx // 4 - patch_sz // 2, (3 * nx) // 4 - patch_sz // 2]
+            patches = torch.stack([t_img[y0 : y0 + patch_sz, x0 : x0 + patch_sz] for y0 in ys for x0 in xs], dim=0)
+        else:
+            y0 = (ny - patch_sz) // 2
+            x0 = (nx - patch_sz) // 2
+            patches = t_img[y0 : y0 + patch_sz, x0 : x0 + patch_sz].unsqueeze(0)
+
+        f_nyq = 0.5 / max_px
+        f_wotf = (na_det + na_ill) / wl_um
+        f_bound = min(f_wotf, f_nyq)
+        f_axial_safe = 0.5 / max(float(dz_um) * na_det, 1e-6) if (dz_um is not None and dz_um > 0) else f_bound
+        f_hi = min(0.75 * f_bound, 1.15 * f_axial_safe)
+        f_fund = 1.5 / (patch_sz * max_px)
+
+        fy = torch.fft.fftfreq(patch_sz, float(px.y), device=t_img.device)[:, None]
+        fx = torch.fft.rfftfreq(patch_sz, float(px.x), device=t_img.device)[None, :]
+        fr = torch.hypot(fy, fx)
+
+        hp = 0.5 * (1.0 - torch.cos(math.pi * torch.clamp((fr - 0.5 * f_fund) / max(f_fund, 1e-6), 0.0, 1.0)))
+        lp = 0.5 * (1.0 + torch.cos(math.pi * torch.clamp((fr - 0.68 * f_hi) / max(0.36 * f_hi, 1e-6), 0.0, 1.0)))
+        hp_spec = hp.to(torch.float32)
+        hp_spec[0, 0] = 0.0
+        bp_spec = (hp * lp).to(torch.float32)
+        bp_spec[0, 0] = 0.0
+
+        p_mean_patch = patches.mean(dim=(-2, -1), keepdim=True)
+        patches_z = patches - p_mean_patch
+        spec = torch.fft.rfft2(patches_z)
+        phi_bp = torch.fft.irfft2(spec * bp_spec[None], s=(patch_sz, patch_sz))
+        phi_hp = torch.fft.irfft2(spec * hp_spec[None], s=(patch_sz, patch_sz))
+
+        bdr = min(14, max(2, patch_sz // 16))
+        phi_bp_c = phi_bp[:, bdr : patch_sz - bdr, bdr : patch_sz - bdr]
+        phi_hp_c = phi_hp[:, bdr : patch_sz - bdr, bdr : patch_sz - bdr]
+        gx = phi_bp_c[:, :-1, 1:] - phi_bp_c[:, :-1, :-1]
+        gy = phi_bp_c[:, 1:, :-1] - phi_bp_c[:, :-1, :-1]
+        g_e = (gx * gx + gy * gy).mean(dim=(-2, -1))
+        v_hp = torch.clamp(phi_hp_c[:, :-1, :-1].var(dim=(-2, -1), unbiased=False), min=1e-12)
+        bl_tenengrad = float((g_e / v_hp).median().item())
+
+        # Hann-windowed rim-to-midband spectral power density ratio
+        wy = torch.hann_window(patch_sz, periodic=False, device=t_img.device)[:, None]
+        wx = torch.hann_window(patch_sz, periodic=False, device=t_img.device)[None, :]
+        win_spec = torch.fft.rfft2(patches_z * (wy * wx)[None])
+        pwr = (win_spec.real * win_spec.real + win_spec.imag * win_spec.imag).mean(dim=0)
+        mid_mask = (fr >= 0.12 * f_bound) & (fr <= 0.65 * f_bound)
+        # Include all outer-rim and 2D corner frequencies (up to sqrt(2) * f_nyq) so both
+        # WOTF-rim rings (~2.1 px) and +-45 deg diagonal Nyquist grids (~1.41 px) are caught.
+        rim_mask = fr >= 0.80 * f_bound
+        mid_pwr = float(pwr[mid_mask].mean().item()) if bool(mid_mask.any()) else 0.0
+        rim_pwr = float(pwr[rim_mask].mean().item()) if bool(rim_mask.any()) else 0.0
+        rim_ratio = float(rim_pwr / max(mid_pwr, 1e-20))
+
+    info = dict(focus_info) if focus_info is not None else {}
+    return {
+        "phase_p98_p02_rad": p98_p02,
+        "phase_std_rad": std_val,
+        "phase_skewness": skew_val,
+        "bandlimited_tenengrad": bl_tenengrad,
+        "rim_to_midband_ratio": rim_ratio,
+        "z_focus_offset": info.get("z_focus_offset"),
+        "focus_prominence": info.get("focus_prominence"),
+        "focus_raw_sharpness": info.get("focus_raw_sharpness"),
+        "focus_at_limit": info.get("focus_at_limit"),
+        "n_focus_rois": info.get("n_focus_rois"),
+        "empty_fov_guard": info.get("empty_fov_guard"),
+        "bf_rms": float(bf_rms) if bf_rms is not None else None,
+    }
 
 
 def compute_bf_rms_error(
@@ -1094,7 +1260,8 @@ class FastPhase2DReconstructor:
         """
         if self.auto_z_focus_offset:
             assert self.focus_bank is not None and self.ws_stage2 is not None
-            best_offset, pre_obj, post_obj = self.focus_bank.estimate_offset_with_stats(zyx_data)
+            diag = self.focus_bank.estimate_offset_with_diagnostics(zyx_data)
+            best_offset = float(diag["z_focus_offset"])
             if self.use_compact:
                 phase_yx = reconstruct_compact_dynamic_z(
                     zyx_data,
@@ -1133,9 +1300,7 @@ class FastPhase2DReconstructor:
                 )
             if return_focus_info:
                 return phase_yx, {
-                    "z_focus_offset": best_offset,
-                    "pre_objective": pre_obj,
-                    "post_objective": post_obj,
+                    **diag,
                     "focus_z_index": focus_z_index(self.nz, best_offset),
                 }
             return phase_yx

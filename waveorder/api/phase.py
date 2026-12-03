@@ -34,6 +34,7 @@ from waveorder.models.isotropic_thin_3d import (
     FastPhase2DReconstructor,
     FocusOffsetBank,
     compute_bf_rms_error,
+    compute_phase2d_qc_metrics,
     select_focus_rois,
 )
 from waveorder.optim import (
@@ -46,6 +47,7 @@ from waveorder.optim._types import OptimizableFloat
 from waveorder.optim.losses import (
     AlternatingSliceCorrelationLossSettings,
     MidbandPowerLossSettings,
+    NormalizedTenengradLossSettings,
     WeightedMidbandPowerLossSettings,
     build_loss_fn,
 )
@@ -697,6 +699,10 @@ def optimize(
 
     if loss_settings is None:
         loss_settings = MidbandPowerLossSettings()
+    elif isinstance(loss_settings, NormalizedTenengradLossSettings) and loss_settings.dz_um is None:
+        loss_settings = loss_settings.model_copy(
+            update={"dz_um": float(s.z_pixel_size) / max(float(s.index_of_refraction_media), 1.0)}
+        )
 
     loss_fn = build_loss_fn(
         loss_settings,

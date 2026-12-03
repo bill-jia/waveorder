@@ -319,3 +319,64 @@ def _plot_focus_metric(
     print(f"Saving plot to {plot_path}")
     plt.savefig(plot_path, bbox_inches="tight", dpi=300)
     plt.close()
+
+
+def focus_from_phase2d(
+    zyx_array: Union[np.ndarray, torch.Tensor],
+    NA_det: float,
+    NA_ill: float,
+    lambda_ill: float,
+    pixel_size: float,
+    z_pixel_size: float,
+    index_of_refraction_media: float = 1.333,
+    *,
+    z_focus_search_slices: float = 3.0,
+    invert_phase_contrast: bool = False,
+    device: Union[str, torch.device, None] = None,
+    return_statistics: bool = False,
+) -> Union[float, tuple[float, dict]]:
+    """Estimate continuous sub-slice focus index via WOTF-inverted 2D phase sharpness.
+
+    Unlike :func:`focus_from_transverse_band` on raw brightfield slices (where pure
+    phase objects exhibit a contrast minimum at focus while absorbing debris exhibits
+    a maximum), this estimator reconstructs band-limited trial 2D phase maps via
+    :class:`~waveorder.models.isotropic_thin_3d.FocusOffsetBank` and maximizes
+    spatially masked Normalized Tenengrad, always producing a unimodal maximum at
+    true monolayer focus.
+
+    Returns ``in_focus_index = (nz // 2) + z_focus_offset`` in continuous slice
+    coordinates ``[0, nz - 1]`` (or ``(in_focus_index, diagnostics)`` when
+    ``return_statistics=True``).
+    """
+    from waveorder.models.isotropic_thin_3d import FocusOffsetBank
+
+    arr = zyx_array.detach().cpu().numpy() if isinstance(zyx_array, torch.Tensor) else np.asarray(zyx_array)
+    if arr.ndim != 3:
+        raise ValueError(f"Expected 3D (Z, Y, X) stack, got shape {arr.shape}")
+    nz, y, x = arr.shape
+    if nz == 1:
+        warnings.warn("The dataset only contained a single slice. Returning trivial slice index = 0.0.")
+        return (0.0, {"z_focus_offset": 0.0, "focus_prominence": 1.0}) if return_statistics else 0.0
+
+    crop_px = min(256, y, x)
+    if crop_px > 32 and crop_px % 2 == 1:
+        crop_px -= 1
+    bank = FocusOffsetBank(
+        crop_px=crop_px,
+        nz=nz,
+        yx_pixel_size=pixel_size,
+        z_pixel_size=z_pixel_size,
+        wavelength_illumination=lambda_ill,
+        index_of_refraction_media=index_of_refraction_media,
+        numerical_aperture_illumination=NA_ill,
+        numerical_aperture_detection=NA_det,
+        z_focus_search_slices=z_focus_search_slices,
+        invert_phase_contrast=invert_phase_contrast,
+        device=device,
+    )
+    diag = bank.estimate_offset_with_diagnostics(arr)
+    # z_list = (nz // 2 - z + z_focus_offset) * dz  => z_focus = nz // 2 + z_focus_offset
+    in_focus_idx = float(np.clip((nz // 2) + float(diag["z_focus_offset"]), 0.0, float(nz - 1)))
+    if return_statistics:
+        return in_focus_idx, diag
+    return in_focus_idx

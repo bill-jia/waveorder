@@ -5,6 +5,7 @@ import torch
 from waveorder.optim.losses import (
     LaplacianVarianceLossSettings,
     MidbandPowerLossSettings,
+    NormalizedTenengradLossSettings,
     NormalizedVarianceLossSettings,
     SpectralFlatnessLossSettings,
     TotalVariationLossSettings,
@@ -95,6 +96,7 @@ def test_all_losses_are_differentiable():
         MidbandPowerLossSettings(),
         WeightedMidbandPowerLossSettings(),
         WeightedMidbandPowerLossSettings(for_focus=True),
+        NormalizedTenengradLossSettings(dz_um=1.0),
         TotalVariationLossSettings(),
         LaplacianVarianceLossSettings(),
         NormalizedVarianceLossSettings(),
@@ -160,3 +162,42 @@ def test_alternating_masked_band_and_gradient():
     torch.testing.assert_close(loss, expected)
     loss.backward()
     assert torch.isfinite(maps.grad).all() and maps.grad.norm() > 0
+
+
+def test_normalized_tenengrad_loss_mask_scale_invariance_and_noise_penalty():
+    y, x = torch.meshgrid(torch.arange(64, dtype=torch.float32), torch.arange(64, dtype=torch.float32), indexing="ij")
+    sharp_cell = (((y - 32) ** 2 + (x - 32) ** 2) < 10.0**2).float() * 1.5
+    blurred_cell = torch.fft.ifft2(
+        torch.fft.fft2(sharp_cell) * torch.exp(-0.5 * ((torch.fft.fftfreq(64)[:, None] ** 2 + torch.fft.fftfreq(64)[None, :] ** 2) / 0.08**2))
+    ).real
+    checker_noise = ((-1.0) ** (y + x)) * 0.6
+
+    roi = torch.ones((64, 64), dtype=torch.bool)
+    roi[:8, :] = False
+    loss_fn = build_loss_fn(
+        NormalizedTenengradLossSettings(dz_um=1.0),
+        NA_det=0.75,
+        wavelength=0.532,
+        pixel_size=0.209,
+        NA_ill=0.65,
+        mask=roi,
+    )
+    l_sharp = loss_fn(sharp_cell)
+    l_scaled = loss_fn(3.2 * sharp_cell - 0.7)
+    l_blur = loss_fn(blurred_cell)
+    l_noisy = loss_fn(sharp_cell + checker_noise)
+
+    # Scale- and offset-invariant when mitotic threshold doesn't change mask
+    loss_unmasked = build_loss_fn(
+        NormalizedTenengradLossSettings(dz_um=1.0, mitotic_outlier_mask=False),
+        NA_det=0.75,
+        wavelength=0.532,
+        pixel_size=0.209,
+        NA_ill=0.65,
+        mask=roi,
+    )
+    torch.testing.assert_close(loss_unmasked(sharp_cell), loss_unmasked(3.2 * sharp_cell - 0.7), rtol=1e-4, atol=1e-4)
+    # Sharp > blurred and clean > Nyquist-noisy (lower loss is better)
+    assert l_sharp < l_blur
+    assert l_sharp < l_noisy
+    assert l_scaled.ndim == 0

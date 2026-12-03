@@ -21,7 +21,12 @@ from waveorder.optim.autoreg import (
 from waveorder.optim.benchmark import benchmark_optimizers
 from waveorder.optim.cache import TransferFunctionCache
 from waveorder.optim.logging import NullLogger, OptimLogger, PrintLogger, TensorBoardLogger
-from waveorder.optim.losses import LossSettings, WeightedMidbandPowerLossSettings, build_loss_fn
+from waveorder.optim.losses import (
+    LossSettings,
+    NormalizedTenengradLossSettings,
+    WeightedMidbandPowerLossSettings,
+    build_loss_fn,
+)
 from waveorder.optim.optimize import OptimizationResult, optimize_reconstruction
 
 __all__ = [
@@ -31,6 +36,7 @@ __all__ = [
     "AutoRegularizationWarning",
     "CacheSpec",
     "TransferFunctionCache",
+    "NormalizedTenengradLossSettings",
     "WeightedMidbandPowerLossSettings",
     "benchmark_optimizers",
     "build_loss_fn",
