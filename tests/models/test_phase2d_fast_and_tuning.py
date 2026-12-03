@@ -264,6 +264,58 @@ def test_auto_z_focus_offset_recovers_drift_and_rejects_mitotic_outliers():
     assert torch.isfinite(phase_yx).all()
 
 
+def test_auto_z_focus_offset_handles_high_phase_cells_and_half_slice_focus_under_shot_noise():
+    """Verify FocusOffsetBank recovers half-integer focus (+0.55 slices) on ~2.2 rad 532 nm
+    adherent cells with realistic shot noise and dz slightly above axial Nyquist (no integer
+    sawtooth lock-in or boundary runaway when z_focus_search_slices=5.0)."""
+    nz, yx = 11, 256
+    pixel_um, dz_um, n_media, wl_um = 0.2089, 1.031, 1.333, 0.532
+    z_px = dz_um * n_media
+    na_det, na_ill = 0.75, 0.65
+    true_off = 0.55
+
+    yy, xx = np.indices((yx, yx))
+    cells = np.zeros((yx, yx), dtype=np.float32)
+    for cy, cx, ry, rx, amp in [
+        (72, 84, 18, 11, 1.8),
+        (150, 110, 22, 13, 2.2),
+        (175, 185, 16, 10, 1.9),
+        (95, 190, 14, 9, 1.6),
+    ]:
+        in_body = (((yy - cy) / ry) ** 2 + ((xx - cx) / rx) ** 2) < 1.0
+        in_nuc = (((yy - cy) / (0.45 * ry)) ** 2 + ((xx - cx) / (0.45 * rx)) ** 2) < 1.0
+        cells[in_body] = 0.45 * amp
+        cells[in_nuc] = amp
+
+    zp = (nz // 2 - torch.arange(nz, dtype=torch.float32) + true_off) * z_px
+    af, pf = itd.calculate_transfer_function((yx, yx), pixel_um, zp, wl_um, n_media, na_ill, na_det)
+    sim = (itd.apply_transfer_function(torch.zeros((yx, yx)), torch.tensor(cells), af, pf) - 9.0).numpy()
+    rng = np.random.default_rng(2026)
+    noisy = sim * 26000.0 + rng.normal(0.0, 180.0, size=sim.shape)
+    stack = np.clip(noisy, 100, 65000).astype(np.uint16)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    for search_slices in (3.0, 5.0):
+        recon = itd.FastPhase2DReconstructor(
+            zyx_shape=(nz, yx, yx),
+            yx_pixel_size=pixel_um,
+            z_pixel_size=z_px,
+            wavelength_illumination=wl_um,
+            index_of_refraction_media=n_media,
+            numerical_aperture_illumination=na_ill,
+            numerical_aperture_detection=na_det,
+            regularization_strength=0.001,
+            rim_taper=0.16,
+            auto_z_focus_offset=True,
+            z_focus_search_slices=search_slices,
+            device=device,
+        )
+        _, info = recon.reconstruct(stack, return_focus_info=True)
+        assert abs(info["z_focus_offset"] - true_off) < 0.20, (
+            f"search_slices={search_slices}: got {info['z_focus_offset']}, expected {true_off}"
+        )
+
+
 def test_compact_dynamic_z_matches_full_frame_wotf():
     """768x768 Tukey-windowed compact dynamic-Z reconstruction closely matches exact full-frame WOTF."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -375,3 +427,49 @@ def test_phase_optimize_cartesian_tilt_from_zero():
     assert fitted.transfer_function.tilt_angle_zenith >= 0.0
     assert 0.0 <= fitted.transfer_function.tilt_angle_azimuth < 2 * np.pi
     assert np.isfinite(recon.values).all()
+
+
+def test_select_focus_rois_finds_sparse_blindgap_cell_and_guards_empty_fov():
+    """Verify dense ROI grid finds a single cell placed in the legacy 4x4 blind gap,
+    drops empty background tiles so they cannot outvote it, and returns 0.0 on an empty FOV."""
+    nz, yx = 11, 1280
+    pixel_um, dz_um, n_media, wl_um = 0.2089, 1.031, 1.333, 0.532
+    z_px = dz_um * n_media
+    na_det, na_ill = 0.75, 0.65
+    true_off = 1.15
+
+    rng = np.random.default_rng(99)
+    empty_stack = np.clip(rng.normal(26000.0, 160.0, size=(nz, yx, yx)), 100, 65000).astype(np.uint16)
+
+    yy, xx = np.indices((256, 256))
+    cell = np.zeros((256, 256), dtype=np.float32)
+    cell[(((yy - 128) / 20.0) ** 2 + ((xx - 128) / 12.0) ** 2) < 1.0] = 0.8
+    cell[(((yy - 128) / 8.0) ** 2 + ((xx - 128) / 6.0) ** 2) < 1.0] = 1.9
+    zp = (nz // 2 - torch.arange(nz, dtype=torch.float32) + true_off) * z_px
+    af, pf = itd.calculate_transfer_function((256, 256), pixel_um, zp, wl_um, n_media, na_ill, na_det)
+    sim_patch = (itd.apply_transfer_function(torch.zeros((256, 256)), torch.tensor(cell), af, pf) - 9.0).numpy()
+    sparse_stack = empty_stack.copy()
+    c0 = (yx - 256) // 2
+    sparse_stack[:, c0 : c0 + 256, c0 : c0 + 256] = np.clip(
+        sim_patch * 26000.0 + rng.normal(0.0, 160.0, size=sim_patch.shape), 100, 65000
+    ).astype(np.uint16)
+
+    rois = itd.select_focus_rois(sparse_stack, crop_px=256, max_tiles=6)
+    assert 1 <= len(rois) <= 2
+    assert any(abs(y0 - c0) <= 128 and abs(x0 - c0) <= 128 for y0, x0 in rois)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    bank = itd.FocusOffsetBank(
+        256,
+        nz,
+        pixel_um,
+        z_px,
+        wl_um,
+        n_media,
+        na_ill,
+        na_det,
+        z_focus_search_slices=3.0,
+        device=device,
+    )
+    assert abs(bank.estimate_offset(sparse_stack) - true_off) < 0.20
+    assert bank.estimate_offset(empty_stack) == pytest.approx(0.0)

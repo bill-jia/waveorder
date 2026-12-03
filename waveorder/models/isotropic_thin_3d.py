@@ -59,10 +59,12 @@ def focus_z_index(nz: int, z_focus_offset: float = 0.0) -> int:
 def select_focus_rois(zyx: np.ndarray | Tensor, crop_px: int = 256, max_tiles: int = 4) -> list[tuple[int, int]]:
     """Select up to ``max_tiles`` central ``(y0, x0)`` tiles rich in adherent-monolayer contrast.
 
-    Scores candidate tiles on a 4x4 grid across the central 76% of the frame by
-    inter-percentile axial contrast ``(p85 - p50)`` of ``|I[z_hi] - I[z_lo]|`` while
-    penalizing extreme caustic outliers (``p99.9 / p85``), so flat spread cells are
-    preferred over isolated spherical mitotic cells, bubbles, or floating debris.
+    Tiles the central 80% of the frame with a dense grid (up to ``12x12 = 144`` patches,
+    eliminating blind gaps between sparse pinholes), scores each patch by slice-mean-normalized
+    Winsorized upper-half variance ``mean(clip(|I_hi/mean_hi - I_lo/mean_lo| - p50, 0, p99 - p50)^2)``
+    (sensitive down to a single cell at ~1-2% tile occupancy while capping <1% dust/caustic
+    spikes), and rejects empty background tiles near the frame's shot-noise floor so sparse
+    FOVs are never outvoted by cell-free crops.
     """
     arr = zyx.detach().cpu().numpy() if isinstance(zyx, Tensor) else np.asarray(zyx)
     nz, y, x = arr.shape
@@ -71,26 +73,49 @@ def select_focus_rois(zyx: np.ndarray | Tensor, crop_px: int = 256, max_tiles: i
     stride = 4 if min(y, x) >= 512 else 1
     z_lo = max(0, nz // 2 - max(1, nz // 4))
     z_hi = min(nz - 1, nz // 2 + max(1, nz // 4))
-    diff = np.abs(
-        arr[z_hi, ::stride, ::stride].astype(np.float32) - arr[z_lo, ::stride, ::stride].astype(np.float32)
-    )
+    hi_s = arr[z_hi, ::stride, ::stride].astype(np.float32)
+    lo_s = arr[z_lo, ::stride, ::stride].astype(np.float32)
+    hi_s *= 1.0 / max(float(hi_s.mean()), 1e-12)
+    lo_s *= 1.0 / max(float(lo_s.mean()), 1e-12)
+    diff = np.abs(hi_s - lo_s)
+
     cs = max(8, crop_px // stride)
     hy, hx = diff.shape
-    margin_y = min(int(0.12 * hy), max(0, (hy - cs) // 2))
-    margin_x = min(int(0.12 * hx), max(0, (hx - cs) // 2))
-    y_starts = np.unique(np.linspace(margin_y, max(margin_y, hy - cs - margin_y), 4, dtype=int))
-    x_starts = np.unique(np.linspace(margin_x, max(margin_x, hx - cs - margin_x), 4, dtype=int))
-    candidates: list[tuple[float, int, int]] = []
+    margin_y = min(int(0.10 * hy), max(0, (hy - cs) // 2))
+    margin_x = min(int(0.10 * hx), max(0, (hx - cs) // 2))
+    span_y = max(1, hy - cs - 2 * margin_y)
+    span_x = max(1, hx - cs - 2 * margin_x)
+    ny_grid = int(np.clip(round(span_y / max(cs, 1)) + 1, 4, 12))
+    nx_grid = int(np.clip(round(span_x / max(cs, 1)) + 1, 4, 12))
+    y_starts = np.unique(np.linspace(margin_y, max(margin_y, hy - cs - margin_y), ny_grid, dtype=int))
+    x_starts = np.unique(np.linspace(margin_x, max(margin_x, hx - cs - margin_x), nx_grid, dtype=int))
+
+    patches = []
+    coords: list[tuple[int, int]] = []
     for ys in y_starts:
+        y0 = min(int(ys * stride), y - crop_px)
         for xs in x_starts:
-            patch = diff[ys : ys + cs, xs : xs + cs]
-            p50, p85, p999 = np.percentile(patch, [50.0, 85.0, 99.9])
-            caustic_penalty = max(1.0, float(p999 / max(p85, 1e-6)) / 4.0)
-            score = float((p85 - p50) / caustic_penalty)
-            candidates.append((score, min(int(ys * stride), y - crop_px), min(int(xs * stride), x - crop_px)))
-    candidates.sort(key=lambda item: item[0], reverse=True)
+            x0 = min(int(xs * stride), x - crop_px)
+            patches.append(diff[ys : ys + cs, xs : xs + cs].ravel())
+            coords.append((y0, x0))
+
+    patch_mat = np.stack(patches, axis=0)
+    p50, p99 = np.percentile(patch_mat, [50.0, 99.0], axis=1)
+    cap = np.maximum(p99 - p50, 1e-9)
+    excess = np.clip(patch_mat - p50[:, None], 0.0, cap[:, None])
+    scores = np.mean(excess * excess, axis=1)
+
+    order = np.argsort(scores)[::-1]
+    best_score = float(scores[order[0]])
+    noise_floor = float(np.percentile(scores, 15.0)) if len(scores) >= 8 else 0.0
+    min_keep_score = max(0.25 * best_score, 2.0 * noise_floor)
+
     chosen: list[tuple[int, int]] = []
-    for _, y0, x0 in candidates:
+    for idx in order:
+        sc = float(scores[idx])
+        if chosen and sc < min_keep_score:
+            break
+        y0, x0 = coords[int(idx)]
         if all(abs(y0 - cy) >= crop_px // 2 or abs(x0 - cx) >= crop_px // 2 for cy, cx in chosen):
             chosen.append((y0, x0))
             if len(chosen) >= max_tiles:
@@ -602,13 +627,13 @@ def reconstruct_compact_dynamic_z(
 class FocusOffsetBank:
     """Precomputed GPU filter bank for per-FOV monolayer ``z_focus_offset`` estimation.
 
-    Uses anti-aliasing regularization (``0.05 * S_phase^2``) and rim apodization
-    (``0.28``) to suppress axial aliasing ripples, reconstructs up to 4 central
-    high-contrast tiles across all offsets in one batched ``einsum`` + ``irfft2``,
-    masks out high-phase spherical mitotic cells / floating debris
-    (``|phi - median| > 1.2 rad`` dilated by the physical defocus-cone radius),
-    and maximizes normalized spatial Tenengrad ``mean(|grad phi|^2) / std(phi)``
-    with 3-point parabolic sub-slice refinement.
+    Folds an axial-Nyquist-safe bandpass (``[f_fund, min(0.78*f_bound, 1.15*0.5/(dz_um*NA_det))]``)
+    into a single precomputed ``256x256`` phase filter bank so discrete Z-sampling does
+    not produce integer/half-integer sawtooth beating, masks compact extreme mitotic
+    spheres / floating debris via an adaptive per-tile quantile threshold
+    (``clamp(3.5 * p98(|phi|), 1.8, 5.5)`` rad) dilated by the physical defocus-cone
+    radius, and maximizes scale-invariant normalized Tenengrad ``mean(|grad phi|^2) / var(phi)``
+    across up to 6 central tiles (median-aggregated) with 3-point parabolic refinement.
     """
 
     def __init__(
@@ -629,11 +654,13 @@ class FocusOffsetBank:
         tilt_angle_zenith: float = 0.0,
         tilt_angle_azimuth: float = 0.0,
         zernike_coefficients: list | None = None,
+        max_tiles: int = 6,
         device: str | torch.device | None = None,
     ):
         self.device = torch.device("cpu") if device is None else torch.device(device)
         self.crop_px = int(crop_px)
         self.nz = int(nz)
+        self.max_tiles = int(max_tiles)
         px = YXPixelSize.from_value(yx_pixel_size)
 
         ws = OpticalWorkspace(
@@ -654,24 +681,42 @@ class FocusOffsetBank:
             ws, nz, z_pixel_size, center_off, invert_phase_contrast, batch_z=nz
         )
         focus_reg = (
-            float(np.clip(0.05 * s2_max, 2e-3, 0.04))
+            float(np.clip(0.02 * s2_max, 5e-4, 0.03))
             if s2_max > 0
-            else max(float(regularization_strength), 2e-3)
+            else max(float(regularization_strength), 1e-3)
         )
 
-        wotf_cut = (float(numerical_aperture_detection) + float(numerical_aperture_illumination)) / float(
-            wavelength_illumination
-        )
-        taper_spec = sampling.rim_taper_weights(
-            (self.crop_px, self.crop_px),
-            px,
-            wotf_cut,
-            0.28,
-            rfft=self.half_plane,
-            device=self.device,
-        )
+        max_px = max(float(px.y), float(px.x))
+        min_px = min(float(px.y), float(px.x))
+        dz_um = float(z_pixel_size) / max(float(index_of_refraction_media), 1.0)
+        na_det = float(numerical_aperture_detection)
+        na_ill = float(numerical_aperture_illumination)
+        wl_um = float(wavelength_illumination)
 
-        span = float(np.clip(z_focus_search_slices, 0.25, max(0.5, float(nz - 1))))
+        f_nyq = 0.5 / max_px
+        f_wotf = (na_det + na_ill) / wl_um
+        f_bound = min(f_wotf, f_nyq)
+        # Transverse spatial frequency above which WOTF axial bandwidth exceeds Z-stack Nyquist:
+        f_axial_safe = 0.5 / max(dz_um * na_det, 1e-6)
+        f_hi = min(0.78 * f_bound, 1.15 * f_axial_safe)
+        f_fund = 1.5 / (self.crop_px * max_px)
+
+        fy = torch.fft.fftfreq(self.crop_px, float(px.y), device=self.device)[:, None]
+        fx = (
+            torch.fft.rfftfreq(self.crop_px, float(px.x), device=self.device)[None, :]
+            if self.half_plane
+            else torch.fft.fftfreq(self.crop_px, float(px.x), device=self.device)[None, :]
+        )
+        fr = torch.hypot(fy, fx)
+
+        hp = 0.5 * (1.0 - torch.cos(math.pi * torch.clamp((fr - 0.5 * f_fund) / max(f_fund, 1e-6), 0.0, 1.0)))
+        lp = 0.5 * (1.0 + torch.cos(math.pi * torch.clamp((fr - 0.72 * f_hi) / max(0.40 * f_hi, 1e-6), 0.0, 1.0)))
+        bp_spec = (hp * lp).to(torch.float32)
+        bp_spec[0, 0] = 0.0
+
+        # Keep bilateral Z support around candidate focal planes so absorption & phase stay decoupled
+        max_safe_span = max(0.5, 0.5 * float(nz - 1) - 1.0)
+        span = float(np.clip(z_focus_search_slices, 0.25, max_safe_span))
         step = 0.25
         half_steps = max(1, int(round(span / step)))
         n_steps = 2 * half_steps + 1
@@ -684,27 +729,27 @@ class FocusOffsetBank:
             )
             bank.append(
                 gram_to_phase_filter(
-                    ws, a_c, p_c, g00_c, g11_c, g01_c, an_c, pn_c, focus_reg, taper_spec=taper_spec
+                    ws, a_c, p_c, g00_c, g11_c, g01_c, an_c, pn_c, focus_reg, taper_spec=bp_spec
                 )
             )
         self.bank = torch.stack(bank, dim=0)  # (K, Z, H, W_spec)
 
-        border = min(12, max(2, self.crop_px // 16))
+        border = min(14, max(3, self.crop_px // 16))
         interior = np.zeros((self.crop_px - 1, self.crop_px - 1), dtype=np.float32)
         interior[border : self.crop_px - 1 - border, border : self.crop_px - 1 - border] = 1.0
         self.interior_mask = torch.as_tensor(interior, dtype=torch.float32, device=self.device)
 
-        # Physical defocus-cone radius in pixels so Fresnel halos around >1.2 rad spheres are masked out.
-        sin_a = min(0.95, float(numerical_aperture_detection) / max(float(index_of_refraction_media), 1.0))
+        # Physical defocus-cone radius in pixels so Fresnel halos around extreme mitotic spheres are masked out.
+        sin_a = min(0.95, na_det / max(float(index_of_refraction_media), 1.0))
         tan_a = sin_a / math.sqrt(max(1.0 - sin_a * sin_a, 0.05))
         cone_um = (span + 0.5) * float(z_pixel_size) * tan_a
-        self.cone_px = int(min(36, max(12, round(cone_um / max(min(px.y, px.x), 1e-3)))))
+        self.cone_px = int(min(36, max(12, round(cone_um / max(min_px, 1e-3)))))
 
     @torch.no_grad()
     def estimate_offset_with_stats(self, zyx: np.ndarray | Tensor) -> tuple[float, float, float]:
         """Return ``(best_offset_slices, pre_objective, post_objective)``."""
         arr = zyx.detach().cpu().numpy() if isinstance(zyx, Tensor) else np.asarray(zyx)
-        rois = select_focus_rois(arr, crop_px=self.crop_px, max_tiles=4)
+        rois = select_focus_rois(arr, crop_px=self.crop_px, max_tiles=self.max_tiles)
         crops = np.stack(
             [arr[:, y0 : y0 + self.crop_px, x0 : x0 + self.crop_px] for y0, x0 in rois],
             axis=0,
@@ -722,30 +767,39 @@ class FocusOffsetBank:
         else:
             recons = torch.fft.ifft2(recons_spec).real  # (M, K, H, W)
 
-        # Mask out > 1.2 rad spherical mitotic cells / floating debris + physical defocus-cone halo margin
+        # Adaptive mitotic-sphere / floating-debris mask: preserves normal 1.2-2.5 rad nuclei
+        # while rejecting compact elevated >3.5-4.5 rad spheres and their Fresnel cones.
         k_mid = len(self.offsets) // 2
-        med = recons[:, k_mid].median(dim=-1, keepdim=True).values.median(dim=-2, keepdim=True).values
-        max_dev = (recons - med[:, None]).abs().amax(dim=1)  # (M, H, W)
-        outlier = (max_dev > 1.2).to(torch.float32)
+        ref_mid = recons[:, k_mid]
+        q98 = torch.quantile(ref_mid.abs().flatten(-2), 0.98, dim=-1)[:, None, None]
+        thresh = torch.clamp(3.5 * q98, min=1.8, max=5.5)
+        max_dev = recons.abs().amax(dim=1)  # (M, H, W)
+        outlier = (max_dev > thresh).to(torch.float32)
         cp = self.cone_px
         dil = F.max_pool2d(outlier[:, None], kernel_size=2 * cp + 1, stride=1, padding=cp)[:, 0]
         clean = (dil < 0.5).to(torch.float32)[:, :-1, :-1] * self.interior_mask[None]
         valid_frac = clean.mean(dim=(-2, -1), keepdim=True)
         fallback = self.interior_mask[None].expand_as(clean)
-        w_mask = torch.where(valid_frac >= 0.15, clean, fallback)[:, None]  # (M, 1, H-1, W-1)
+        w_mask = torch.where(valid_frac >= 0.25, clean, fallback)[:, None]  # (M, 1, H-1, W-1)
 
         gx = recons[:, :, :-1, 1:] - recons[:, :, :-1, :-1]
         gy = recons[:, :, 1:, :-1] - recons[:, :, :-1, :-1]
         w_sum = torch.clamp(w_mask.sum(dim=(-2, -1)), min=16.0)  # (M, 1)
-        g_energy = ((gx * gx + gy * gy) * w_mask).sum(dim=(-2, -1)) / w_sum  # (M, K)
+        g_energy = ((gx * gx + gy * gy) * w_mask).sum(dim=(-2, -1)) / w_sum  # (M, K) rad^2
         sub_p = recons[:, :, :-1, :-1]
         p_mean = (sub_p * w_mask).sum(dim=(-2, -1), keepdim=True) / w_sum[:, :, None, None]
-        p_std = torch.sqrt(torch.clamp((((sub_p - p_mean) ** 2) * w_mask).sum(dim=(-2, -1)) / w_sum, min=1e-12))
-        tile_scores = g_energy / p_std
+        p_var = torch.clamp((((sub_p - p_mean) ** 2) * w_mask).sum(dim=(-2, -1)) / w_sum, min=1e-12)  # rad^2
+        tile_scores = g_energy / p_var  # Scale-invariant dimensionless sharpness
         g_norm = tile_scores / torch.clamp(tile_scores.mean(dim=-1, keepdim=True), min=1e-20)
-        scores = g_norm.mean(dim=0).cpu().numpy()
+        if g_norm.shape[0] >= 3:
+            scores = g_norm.median(dim=0).values.cpu().numpy()
+        else:
+            scores = g_norm.mean(dim=0).cpu().numpy()
 
         pre_obj = float(scores[k_mid])
+        # Guard completely cell-free FOVs (pure shot noise -> flat objective curve across Z)
+        if float(np.max(scores)) < 1.10 * max(float(np.min(scores)), 1e-12):
+            return float(self.offsets[k_mid]), pre_obj, pre_obj
         k_best = int(np.argmax(scores))
         best_off = float(self.offsets[k_best])
         post_obj = float(scores[k_best])
