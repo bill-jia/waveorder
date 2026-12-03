@@ -499,6 +499,10 @@ def apply_phase_filter_streaming(
     zyx_src = np.ascontiguousarray(zyx_data) if is_numpy else zyx_data
     out_spec = torch.zeros((y, sw), dtype=torch.complex64, device=dev)
 
+    # Z-chunked linear accumulation bounds peak VRAM and is mathematically exact: all cross-slice
+    # optical coupling (jointly decoupling absorption vs. phase across all Z slices) is already
+    # encoded in f_phase via the 2x2 Gram matrix inverse, so applying f_phase to Y has no
+    # cross-slice data terms Y(z1)*Y(z2), only the linear sum_z f_phase[z] * Y[z].
     for z0 in range(0, nz, z_chunk):
         z1 = min(z0 + z_chunk, nz)
         if is_numpy:
@@ -553,6 +557,8 @@ def reconstruct_compact_dynamic_z(
     dev = ws_compact.device
     nz, y, x = zyx_data.shape
     even_full = (y % 2 == 0) and (x % 2 == 0)
+    # Real-valued brightfield frames have conjugate-symmetric 2D FFTs, so rfft2 stores only the
+    # non-negative horizontal frequencies (sw = x // 2 + 1, e.g. 4168 -> 2085), halving VRAM/compute.
     sw = (x // 2 + 1) if even_full else x
     mc_y, mc_x = ws_compact.yx_shape
 
@@ -581,6 +587,10 @@ def reconstruct_compact_dynamic_z(
     zyx_src = np.ascontiguousarray(zyx_data) if is_numpy else zyx_data
     out_spec = torch.zeros((y, sw), dtype=torch.complex64, device=dev)
 
+    # Z-chunked linear accumulation bounds peak VRAM and is mathematically exact: all cross-slice
+    # optical coupling (jointly decoupling absorption vs. phase across all Z slices) is already
+    # encoded in f_phase via the 2x2 Gram matrix inverse, so applying f_phase to Y has no
+    # cross-slice data terms Y(z1)*Y(z2), only the linear sum_z f_phase[z] * Y[z].
     for z0 in range(0, nz, z_chunk):
         z1 = min(z0 + z_chunk, nz)
         bz = z1 - z0
@@ -702,6 +712,8 @@ class FocusOffsetBank:
         f_fund = 1.5 / (self.crop_px * max_px)
 
         fy = torch.fft.fftfreq(self.crop_px, float(px.y), device=self.device)[:, None]
+        # For real-valued even crops, rfft2 exploits conjugate symmetry Y(-fx, -fy) = Y*(fx, fy) and
+        # stores only the non-negative horizontal frequencies: W_spec = crop_px // 2 + 1 (e.g. 256 -> 129).
         fx = (
             torch.fft.rfftfreq(self.crop_px, float(px.x), device=self.device)[None, :]
             if self.half_plane
@@ -709,6 +721,8 @@ class FocusOffsetBank:
         )
         fr = torch.hypot(fy, fx)
 
+        # Radial bandpass filter: smooth raised-cosine high-pass (hp) multiplied by low-pass (lp).
+        # Composed (pre-multiplied) into each WOTF inverse filter below so runtime needs only one contraction.
         hp = 0.5 * (1.0 - torch.cos(math.pi * torch.clamp((fr - 0.5 * f_fund) / max(f_fund, 1e-6), 0.0, 1.0)))
         lp = 0.5 * (1.0 + torch.cos(math.pi * torch.clamp((fr - 0.72 * f_hi) / max(0.40 * f_hi, 1e-6), 0.0, 1.0)))
         bp_spec = (hp * lp).to(torch.float32)
@@ -722,6 +736,8 @@ class FocusOffsetBank:
         n_steps = 2 * half_steps + 1
         self.offsets = np.linspace(center_off - span, center_off + span, n_steps, dtype=np.float32)
 
+        # Build the filter bank tensor: a stack of K precomputed 3D Fourier filters (one per candidate
+        # focal-plane offset self.offsets[k]), each pre-multiplied by bp_spec(fr).
         bank = []
         for off in self.offsets:
             a_c, p_c, g00_c, g11_c, g01_c, an_c, pn_c, _ = calculate_wotf_and_gram(
@@ -732,7 +748,7 @@ class FocusOffsetBank:
                     ws, a_c, p_c, g00_c, g11_c, g01_c, an_c, pn_c, focus_reg, taper_spec=bp_spec
                 )
             )
-        self.bank = torch.stack(bank, dim=0)  # (K, Z, H, W_spec)
+        self.bank = torch.stack(bank, dim=0)  # (K, Z, H, W_spec), where W_spec = H // 2 + 1 for rfft2
 
         border = min(14, max(3, self.crop_px // 16))
         interior = np.zeros((self.crop_px - 1, self.crop_px - 1), dtype=np.float32)
@@ -761,6 +777,8 @@ class FocusOffsetBank:
         means = torch.clamp(t_crops.mean(dim=(-2, -1), keepdim=True), min=1e-12)
         t_crops.div_(means).sub_(1.0)
         c_spec = torch.fft.rfft2(t_crops) if self.half_plane else torch.fft.fft2(t_crops)
+        # Contract over Z for all M crops and all K candidate focus offsets in parallel:
+        # bank[k, z, r, c] * c_spec[m, z, r, c] -> recons_spec[m, k, r, c]
         recons_spec = torch.einsum("kzrc,mzrc->mkrc", self.bank, c_spec)
         if self.half_plane:
             recons = torch.fft.irfft2(recons_spec, s=(self.crop_px, self.crop_px))
